@@ -35,6 +35,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -429,11 +430,73 @@ func ReconstructSharedDirFromImage(ctx context.Context, bundleRootfs, restoreID,
 type CreateSandboxOpts struct {
 	SandboxID string
 	Hostname  string
+	// StateVolume is the actor's state volume, when the guest mounts it.
+	StateVolume *GuestStateVolume
+}
+
+// GuestStateVolumeDir is where the guest mounts an actor's state volume.
+const GuestStateVolumeDir = "/run/kata-containers/sandbox/state-volume"
+
+// GuestStateVolume is an actor's state volume as the guest mounts it at
+// GuestStateVolumeDir.
+type GuestStateVolume struct {
+	// Device is the guest device node that holds the filesystem.
+	Device string
+	// Pmem is whether Device is a virtio-pmem device. Otherwise it is a
+	// virtio-blk disk.
+	Pmem    bool
+	Fstype  string
+	Options []string
+	// Dirs are created on the volume if absent, in order.
+	Dirs []GuestDir
+}
+
+// GuestDir is a directory on a guest-mounted state volume.
+type GuestDir struct {
+	// Path is relative to GuestStateVolumeDir.
+	Path string
+	Mode os.FileMode
+}
+
+const (
+	// blkDriver mounts a virtio-blk disk named by its device node.
+	blkDriver = "blk"
+	// localDriver creates a directory in the guest. It mounts nothing.
+	localDriver = "local"
+)
+
+// storages returns the kata-agent storages that mount the volume and create
+// its directories.
+func (v *GuestStateVolume) storages() []*agentpb.Storage {
+	driver := blkDriver
+	if v.Pmem {
+		// The agent's nvdimm driver waits for an ACPI NVDIMM, which a
+		// virtio-pmem device is not. The virtio-fs driver only mounts its
+		// source, and the device is there from boot.
+		driver = virtioFSDriver
+	}
+	storages := []*agentpb.Storage{{
+		Driver: driver,
+		Source: v.Device,
+		Fstype: v.Fstype,
+		// nodev as on the share: the workload writes the volume.
+		Options:    append(slices.Clone(v.Options), "nodev"),
+		MountPoint: GuestStateVolumeDir,
+	}}
+	for _, d := range v.Dirs {
+		storages = append(storages, &agentpb.Storage{
+			Driver:     localDriver,
+			Options:    []string{fmt.Sprintf("mode=%04o", d.Mode.Perm())},
+			MountPoint: filepath.Join(GuestStateVolumeDir, d.Path),
+		})
+	}
+	return storages
 }
 
 // CreateSandboxForActor creates the guest sandbox with the kataShared virtio-fs mount
 // (the merged rootfs trees, durable volumes, CSI volumes, and system-info
-// volumes every container runs on). Mirrors kata startSandbox.
+// volumes every container runs on), and the actor's state volume if the
+// guest mounts it. Mirrors kata startSandbox.
 func (a *AgentClient) CreateSandboxForActor(ctx context.Context, opts CreateSandboxOpts) error {
 	storages := []*agentpb.Storage{{
 		Driver: virtioFSDriver,
@@ -444,6 +507,9 @@ func (a *AgentClient) CreateSandboxForActor(ctx context.Context, opts CreateSand
 		Options:    []string{"nodev"},
 		MountPoint: guestSharedDir,
 	}}
+	if opts.StateVolume != nil {
+		storages = append(storages, opts.StateVolume.storages()...)
+	}
 	return a.CreateSandbox(ctx, &agentpb.CreateSandboxRequest{
 		Hostname:  opts.Hostname,
 		SandboxId: opts.SandboxID,

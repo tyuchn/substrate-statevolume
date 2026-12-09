@@ -183,6 +183,24 @@ func TestShapeMicroVM_TranslatesSourcesIntoTheShare(t *testing.T) {
 	}
 }
 
+// With GuestDurableDir set, durable-dir binds point at the guest's own mount.
+// The other volumes still come through the share.
+func TestShapeMicroVM_GuestDurableDir(t *testing.T) {
+	spec := Build(parityOptions)
+	o := MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", GuestDurableDir: "/run/volume/durable-dir"}
+	if err := ShapeMicroVM(spec, o); err != nil {
+		t.Fatalf("ShapeMicroVM() = %v", err)
+	}
+	for dest, want := range map[string]string{
+		"/var/data": "/run/volume/durable-dir/data",
+		"/mnt/csi":  GuestSharedDir + "/" + ShareCSI + "/csi",
+	} {
+		if got := mountFor(t, spec, dest).Source; got != want {
+			t.Errorf("%s source = %q, want %q", dest, got, want)
+		}
+	}
+}
+
 // ShapeMicroVM errors on a bind that is not staged into the share.
 func TestShapeMicroVM_UnstagedSourceIsAnError(t *testing.T) {
 	spec := Build(Options{Container: &ateworkerpb.Container{ContainerSpec: &ateworkerpb.ContainerSpec{Args: []string{"/app"}}}})

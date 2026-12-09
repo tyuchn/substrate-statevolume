@@ -124,7 +124,7 @@ func newStateVolumeActor(t *testing.T, restorePoints bool) *stateVolumeActor {
 	advertiseRuntime(t, a.s, a.rec)
 	a.s.stateVolumes = &stateVolumeNode{
 		client: a.plugin,
-		forms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV},
+		forms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV},
 		jwts:   testWorkerActorJWTs(),
 	}
 	store := &trackerStore{s: a.s}
@@ -174,7 +174,7 @@ func TestRunPreparesStateVolume(t *testing.T) {
 		ActorJwt:        "test-actor-jwt",
 		TargetDir:       ateletpath.StateVolumeTargetDir(pluginActorUID),
 		VolumeContext:   map[string]string{"bucket": "b"},
-		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE},
 		DiscardContents: true,
 	}
 	if !proto.Equal(got, want) {
@@ -185,6 +185,33 @@ func TestRunPreparesStateVolume(t *testing.T) {
 	}
 	if got := a.worker.stateVolume("RunWorkload"); !proto.Equal(got, wantWorkerVolume) {
 		t.Errorf("RunWorkload state volume = %v, want %v", got, wantWorkerVolume)
+	}
+}
+
+// An image reaches the worker with the filesystem type and mount options the
+// guest mounts it with.
+func TestRunPassesImageToWorker(t *testing.T) {
+	a := newStateVolumeActor(t, true)
+	image := "/var/lib/ate/state-volumes/" + pluginActorUID + "/data.img"
+	a.plugin.attachment = &statevolume.VolumeAttachment{
+		Form:         statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
+		Path:         image,
+		Fstype:       "ext4",
+		MountOptions: []string{"dax", "noatime"},
+	}
+	req := a.runRequest(t)
+	req.StateVolume = testStateVolume()
+	if _, err := a.s.Run(t.Context(), req); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := &ateworkerpb.StateVolume{
+		Form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
+		Path:         image,
+		Fstype:       "ext4",
+		MountOptions: []string{"dax", "noatime"},
+	}
+	if got := a.worker.stateVolume("RunWorkload"); !proto.Equal(got, want) {
+		t.Errorf("RunWorkload state volume = %v, want %v", got, want)
 	}
 }
 
@@ -216,6 +243,12 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 		name: "the driver returns a form atelet did not offer",
 		mutate: func(a *stateVolumeActor) {
 			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV, Path: testVolumePath}
+		},
+		want: codes.Internal,
+	}, {
+		name: "the driver returns an image without its filesystem type",
+		mutate: func(a *stateVolumeActor) {
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, Path: testVolumePath}
 		},
 		want: codes.Internal,
 	}, {

@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/codes"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
@@ -127,7 +128,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 		dir := writeSnapshotConfig(t, []map[string]any{
 			{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"},
 		})
-		if err := rewriteSnapshotPaths(dir, id, kernel, image); err != nil {
+		if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err != nil {
 			t.Fatalf("rewriteSnapshotPaths: %v", err)
 		}
 		if got, want := readFsSockets(t, dir)[kata.FsTag], kata.VirtiofsdSocketPath(id); got != want {
@@ -143,7 +144,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 			dir := writeSnapshotConfig(t, []map[string]any{
 				{"tag": tag, "socket": "/run/vc/vm/golden/other.sock"},
 			})
-			if err := rewriteSnapshotPaths(dir, id, kernel, image); err == nil {
+			if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err == nil {
 				t.Fatalf("rewriteSnapshotPaths accepted fs tag %q, want an error", tag)
 			}
 		}
@@ -164,7 +165,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 				{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"},
 			})
 			mutateSnapshotConfig(t, dir, mutate)
-			if err := rewriteSnapshotPaths(dir, id, kernel, image); err == nil {
+			if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err == nil {
 				t.Fatalf("rewriteSnapshotPaths accepted a config with %s, want an error", name)
 			}
 		})
@@ -191,7 +192,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := rewriteSnapshotPaths(dir, id, kernel, image); err == nil {
+		if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err == nil {
 			t.Fatal("rewriteSnapshotPaths accepted a pmem device it does not know, want an error")
 		}
 	})
@@ -200,7 +201,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 		dir := writeSnapshotConfig(t, []map[string]any{
 			{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"},
 		})
-		if err := rewriteSnapshotPaths(dir, id, kernel, image); err != nil {
+		if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err != nil {
 			t.Fatalf("rewriteSnapshotPaths: %v", err)
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "config.json"))
@@ -256,7 +257,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 			t.Fatalf("linking config.json: %v", err)
 		}
 
-		if err := rewriteSnapshotPaths(dir, id, kernel, image); err != nil {
+		if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err != nil {
 			t.Fatalf("rewriteSnapshotPaths: %v", err)
 		}
 		if got, want := readFsSockets(t, dir)[kata.FsTag], kata.VirtiofsdSocketPath(id); got != want {
@@ -307,7 +308,7 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 		}
 		inoBefore := fiBefore.Sys().(*syscall.Stat_t).Ino
 
-		if err := rewriteSnapshotPaths(dir, id, kernel, image); err != nil {
+		if err := rewriteSnapshotPaths(dir, id, kernel, image, nil); err != nil {
 			t.Fatalf("rewriteSnapshotPaths: %v", err)
 		}
 
@@ -320,6 +321,68 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 			t.Errorf("config.json inode changed (%d -> %d); expected no rewrite when socket paths already match", inoBefore, inoAfter)
 		}
 	})
+}
+
+// A guest that mounts its state volume resumes with the volume's device
+// attached, so the snapshot's device must point at the actor's volume, and a
+// snapshot and an actor that disagree about the device cannot be paired.
+func TestRewriteSnapshotPaths_StateVolumeImage(t *testing.T) {
+	const (
+		id     = "actor-uid"
+		kernel = "/var/lib/ate/actors/actor-uid/sandbox-assets/kata-kernel"
+		image  = "/var/lib/ate/actors/actor-uid/sandbox-assets/kata-image"
+	)
+	volume := &guestVolume{form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE, path: "/var/lib/ate/state-volumes/actor-uid/data.img"}
+	tests := []struct {
+		name string
+		// snapshotImage is the state volume image the snapshot was taken
+		// with, or empty for a snapshot taken without one.
+		snapshotImage string
+		volume        *guestVolume
+		wantCode      codes.Code
+	}{
+		{name: "the device is repointed at the actor's image", snapshotImage: "/var/lib/ate/state-volumes/other/data.img", volume: volume},
+		{name: "a snapshot with the device needs the image", snapshotImage: "/var/lib/ate/state-volumes/other/data.img", wantCode: codes.FailedPrecondition},
+		{name: "an actor with the image needs a snapshot with the device", volume: volume, wantCode: codes.FailedPrecondition},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeSnapshotConfig(t, []map[string]any{{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"}})
+			if tc.snapshotImage != "" {
+				mutateSnapshotConfig(t, dir, func(cfg map[string]any) {
+					cfg["pmem"] = append(cfg["pmem"].([]any), map[string]any{"id": stateVolumeDeviceID, "file": tc.snapshotImage})
+				})
+			}
+			err := rewriteSnapshotPaths(dir, id, kernel, image, tc.volume)
+			if apierror.Code(err) != tc.wantCode {
+				t.Fatalf("rewriteSnapshotPaths = %v, want code %v", err, tc.wantCode)
+			}
+			if tc.wantCode != codes.OK {
+				return
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg struct {
+				Pmem []struct {
+					ID   string `json:"id"`
+					File string `json:"file"`
+				} `json:"pmem"`
+			}
+			if err := json.Unmarshal(b, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, pm := range cfg.Pmem {
+				got[pm.ID] = pm.File
+			}
+			want := map[string]string{guestImagePmemID: image, stateVolumeDeviceID: volume.path}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("pmem files (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestRestoreWorkloadRejectsEmptyRestoreDir(t *testing.T) {

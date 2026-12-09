@@ -191,6 +191,17 @@ func (a *AgentClient) CreateSandbox(ctx context.Context, req *agentpb.CreateSand
 	return nil
 }
 
+// DestroySandbox stops every container and has the agent exit. The agent is
+// the guest's init: on exit it syncs the guest's filesystems and powers the
+// guest off. The call may fail with a closed connection once the agent is
+// gone. Mirrors grpc.AgentService/DestroySandbox.
+func (a *AgentClient) DestroySandbox(ctx context.Context) error {
+	if err := a.client.Call(ctx, "grpc.AgentService", "DestroySandbox", &agentpb.DestroySandboxRequest{}, &emptypb.Empty{}); err != nil {
+		return fmt.Errorf("agent DestroySandbox: %w", err)
+	}
+	return nil
+}
+
 // UpdateInterface configures a guest network interface (the kata shim's job, which
 // ateworker does itself). The agent matches the link by HwAddr, then applies the
 // name/IP/MTU. Mirrors grpc.AgentService/UpdateInterface (returns the resulting

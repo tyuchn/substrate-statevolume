@@ -176,7 +176,16 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	tPause := time.Now()
 	dPrep = tPause.Sub(tStart)
-	pauseErr := client.Pause(ctx)
+	// A guest that mounts the state volume holds writes the volume has not
+	// seen yet. A MEMORY snapshot carries them in the guest's memory. The
+	// lower fidelities discard the guest, so it is shut down instead of
+	// paused: the agent syncs the guest's filesystems on its way out.
+	var pauseErr error
+	if storage.guest != nil && scope != ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		pauseErr = s.shutDownGuest(ctx, ra)
+	} else {
+		pauseErr = client.Pause(ctx)
+	}
 	dPause = time.Since(tPause)
 	if pauseErr != nil {
 		return nil, fmt.Errorf("while pausing guest: %w", pauseErr)
@@ -207,8 +216,8 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	//     volumes — the memory snapshot does not carry rootfs writes. Under
 	//     VOLUMES the workload cold-starts on restore, discarding rootfs state.
 	//
-	// An actor's state volume holds its durable-dir volumes and rootfs uppers
-	// past this activation, so neither is archived.
+	// What the actor's state volume holds stays there past this activation,
+	// so it is not archived.
 	shipsRootfs := includesRootfs(scope)
 	var durableFiles []string
 	var snapshotRelease func()
@@ -230,7 +239,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			return err
 		})
 	}
-	if durable && !storage.onVolume {
+	if durable && !storage.durableOnVolume {
 		g.Go(func() error {
 			t := time.Now()
 			var err error
@@ -239,7 +248,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			return err
 		})
 	}
-	if shipsRootfs && !storage.onVolume {
+	if shipsRootfs && !storage.upperOnVolume {
 		g.Go(func() error {
 			t := time.Now()
 			err := s.tarRootfsUpper(gctx, storage.upperDir, checkpointDir, containerNames(req.GetSpec().GetContainers()))
@@ -250,8 +259,8 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	if storage.onVolume {
-		marker, err := writeStateVolumeMarker(checkpointDir, req.GetStateVolume())
+	if storage.onVolume() {
+		marker, err := writeStateVolumeMarker(checkpointDir, storage)
 		if err != nil {
 			return nil, err
 		}
@@ -292,7 +301,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		slog.Duration("durable_dir", dDurable), slog.Duration("rootfs_upper", dUpper),
 		slog.Duration("teardown", dTeardown))
 	s.recordFinalIfEnded(ctx, hosted)
-	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles, DataSnapshotFiles: durableFiles, OnStateVolume: storage.onVolume}
+	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles, DataSnapshotFiles: durableFiles, OnStateVolume: storage.onVolume()}
 	if err := ateworker.RecordCheckpoint(checkpointDir, s.bootID, scope, resp); err != nil {
 		slog.WarnContext(ctx, "Failed to record checkpoint completion marker", slog.String("actorUID", actorUID), slog.Any("err", err))
 	}
@@ -569,7 +578,7 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 	// doesn't know it — and its absence is what marks a worker as holding no
 	// disk-backed upper. Runs after the checkpoint tar, which is already on disk.
 	// An upper on the actor's state volume stays for the next activation.
-	if !st.onVolume {
+	if !st.upperOnVolume {
 		if err := os.RemoveAll(st.upperDir); err != nil {
 			slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
 		}

@@ -503,7 +503,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	// Prepare each container's OCI spec + record its bundle rootfs (the overlay
 	// lower the host merges under the container's writable upper).
-	ctrs, err := s.buildActorContainers(p.actorUID, p.storage.actorDirs(p.actorDirs), containers)
+	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, p.storage, containers)
 	if err != nil {
 		return err
 	}
@@ -572,6 +572,9 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	// on a failed agent dial below, so keep it here.
 	consoleLog := kata.ConsoleLogPath(actorUID)
 	vmCfg := buildVMConfig(actorUID, kernel, image, kparams, consoleLog, memMiB, vcpus, s.guestDebug)
+	if p.storage.guest != nil {
+		p.storage.guest.addDevice(&vmCfg)
+	}
 	if err := client.CreateVM(ctx, vmCfg); err != nil {
 		return fmt.Errorf("while creating VM: %w", err)
 	}
@@ -629,7 +632,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	attribution := p.actorAttribution()
 	// Post-boot kata-agent setup: sandbox, guest networking, start each container.
-	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs); err != nil {
+	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs, p.storage.guestStateVolume(durableVolumeNames(containers))); err != nil {
 		return err
 	}
 	tContainers := time.Now()
@@ -676,13 +679,15 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 // and records the bundle rootfs that backs the overlay's RO lower. No host disk is
 // mounted here — the merged overlays are assembled in stageMergedRootfs after the
 // sandbox state is clean. Both RunWorkload and RestoreWorkload go through here.
-func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container) ([]actorContainer, error) {
+// st decides where each spec takes the durable-dir volumes from.
+func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, st actorStorage, containers []*ateworkerpb.Container) ([]actorContainer, error) {
+	actorDirs = st.actorDirs(actorDirs)
 	ctrs := make([]actorContainer, len(containers))
 	for i, c := range containers {
 		cn := c.GetName()
 		bundle := ociBundlePath(actorDirs, cn)
 		spec := ocispec.Build(ocispec.Options{ActorUID: actorUID, ActorDirs: actorDirs, Container: c})
-		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn}); err != nil {
+		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn, GuestDurableDir: st.guestDurableDir()}); err != nil {
 			return nil, fmt.Errorf("while shaping the OCI spec for %q: %w", cn, err)
 		}
 		// Compose the bundle rootfs from the node's cached image layers (an
@@ -733,7 +738,9 @@ func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRun
 			}
 		}
 	}
-	if hasDurableVolumes(containers) {
+	// A state volume the guest mounts holds the durable-dir volumes, so the
+	// share has none.
+	if hasDurableVolumes(containers) && st.guest == nil {
 		if err := s.stageDurableVolumes(ctx, id, st.durableDir); err != nil {
 			return nil, fmt.Errorf("while staging durable-dir volumes: %w", err)
 		}
@@ -868,7 +875,8 @@ func buildFsConfigs(id string) []ch.FsConfig {
 // does at boot: establish the sandbox once (mounting the kataShared virtio-fs base),
 // configure guest networking (eth0 IP/MAC/MTU + routes) once, then start each
 // container on its own overlay rootfs. On failure it dumps guest diagnostics.
-func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer) error {
+// stateVolume is the actor's state volume if the guest mounts it.
+func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer, stateVolume *kata.GuestStateVolume) error {
 	id := attribution.UID
 	// Establish the agent sandbox + the kataShared virtio-fs mount (every
 	// container's merged rootfs, durable volumes, CSI volumes, and system-info
@@ -876,8 +884,9 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentCo
 	tStart := time.Now()
 	sbCtx, sbCancel := context.WithTimeout(ctx, 20*time.Second)
 	err := ac.CreateSandboxForActor(sbCtx, kata.CreateSandboxOpts{
-		SandboxID: id,
-		Hostname:  ctrs[0].spec.Hostname,
+		SandboxID:   id,
+		Hostname:    ctrs[0].spec.Hostname,
+		StateVolume: stateVolume,
 	})
 	sbCancel()
 	if err != nil {

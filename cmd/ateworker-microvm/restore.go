@@ -178,13 +178,13 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 
 	// Restore the durable-dir volumes before anything can observe them: for MEMORY
 	// that means before the share's virtiofsd starts, for the lower fidelities
-	// before the workload cold-starts. A snapshot taken with a state volume
-	// has no archives: the volume holds the durable-dir volumes as they were.
-	// A snapshot with archives replaces what the volume holds.
-	if err := storage.prepareVolumeDirs(durableVolumeNames(p.containers), !fromVolume); err != nil {
+	// before the workload cold-starts. A snapshot that left them on the state
+	// volume has no archives of them: the volume holds them as they were. A
+	// snapshot with archives replaces what the volume holds.
+	if err := storage.prepareVolumeDirs(durableVolumeNames(p.containers), !fromVolume.durable); err != nil {
 		return nil, err
 	}
-	if hasDurableVolumes(p.containers) && !fromVolume {
+	if hasDurableVolumes(p.containers) && !fromVolume.durable {
 		if err := untarDurableVolumes(storage.durableDir, restoreDir, durableVolumeNames(p.containers)); err != nil {
 			return nil, err
 		}
@@ -192,7 +192,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 
 	switch scope := req.GetFidelity(); scope {
 	case ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY:
-		p.keepRootfsUpper = fromVolume
+		p.keepRootfsUpper = fromVolume.upper
 		if err := s.restoreMemoryFidelity(ctx, p, scope, restoreDir, req.GetPreserveRestoreDir(), tStart); err != nil {
 			return nil, err
 		}
@@ -202,7 +202,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		// from the snapshot instead of starting from a pristine dir, overlapped
 		// with its bundle preparation like the MEMORY path does.
 		p.rootfsUpperSnapshotDir = restoreDir
-		p.keepRootfsUpper = fromVolume
+		p.keepRootfsUpper = fromVolume.upper
 		if err := s.coldBootActorRetrying(ctx, p); err != nil {
 			return nil, err
 		}
@@ -281,7 +281,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// Repoint the snapshot's per-actor paths to this actor's: its VMDir
 	// sockets and files, and the kernel and guest image atelet staged under
 	// this actor's own directory.
-	if err := rewriteSnapshotPaths(restoreDir, actorUID, kernel, image); err != nil {
+	if err := rewriteSnapshotPaths(restoreDir, actorUID, kernel, image, p.storage.guest); err != nil {
 		return fmt.Errorf("while rewriting snapshot paths: %w", err)
 	}
 	srcID := actorUID
@@ -322,7 +322,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// deterministic unpack of the same image at the same <cid>/rootfs path
 	// (plus, for merged rootfs, the upper re-materialized from the tar).
 	containers := p.containers
-	ctrs, err := s.buildActorContainers(p.actorUID, p.storage.actorDirs(p.actorDirs), containers)
+	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, p.storage, containers)
 	if err != nil {
 		return err
 	}
@@ -581,7 +581,7 @@ func maybeDropStagedMemoryImage(ctx context.Context, restoreDir, memMode string,
 // on the actor's state volume stays.
 func (s *AteWorkerService) cleanupFailedRestoreRootfs(ctx context.Context, actorUID string, actorDirs *ateworkerpb.ActorDirs, st actorStorage) {
 	s.cleanupSandboxState(ctx, actorUID)
-	if !st.onVolume {
+	if !st.upperOnVolume {
 		if err := os.RemoveAll(st.upperDir); err != nil {
 			slog.WarnContext(ctx, "Failed to remove rootfs upper dir after Restore failure", slog.String("actorUID", actorUID), slog.Any("err", err))
 		}
@@ -687,8 +687,9 @@ func isVMMTransportError(err error) bool {
 // image, which atelet stages under each actor's own directory and removes
 // with the actor, so the source actor's copies may be gone. How atelet
 // identifies the runtime (asset URLs today, a SandboxConfig hash later)
-// changes none of this. The overlay has no per-actor disk to repoint.
-func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
+// changes none of this. The overlay has no per-actor disk to repoint. A state
+// volume the guest mounts is a device of the VM, repointed at volume.
+func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, volume *guestVolume) error {
 	cfgPath := filepath.Join(snapshotDir, "config.json")
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -758,8 +759,14 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
 		payload["kernel"] = kernel
 		changed = true
 	}
+	// The guest holds its state volume mounted, so the restored VM must have
+	// the device the snapshot was taken with, backed by the actor's volume.
+	volumeImage := ""
+	if volume != nil && volume.form == ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE {
+		volumeImage = volume.path
+	}
 	pmems, _ := cfg["pmem"].([]any)
-	guestImage := false
+	guestImage, stateVolume := false, false
 	for _, pm := range pmems {
 		pmm, ok := pm.(map[string]any)
 		if !ok {
@@ -772,12 +779,24 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
 				pmm["file"] = image
 				changed = true
 			}
+		case stateVolumeDeviceID:
+			if volumeImage == "" {
+				return apierror.FailedPrecondition("the snapshot was taken with a state volume image, and the actor has none")
+			}
+			stateVolume = true
+			if got, _ := pmm["file"].(string); got != volumeImage {
+				pmm["file"] = volumeImage
+				changed = true
+			}
 		default:
 			return fmt.Errorf("snapshot config %q has pmem device with unknown id %q", cfgPath, pmID)
 		}
 	}
 	if !guestImage {
 		return fmt.Errorf("snapshot config %q has no %q pmem device", cfgPath, guestImagePmemID)
+	}
+	if volumeImage != "" && !stateVolume {
+		return apierror.FailedPrecondition("the actor has a state volume image, and the snapshot was taken without one")
 	}
 	if !changed {
 		// Same-actor resume: nothing to rewrite, so leave a preserved snapshot untouched.

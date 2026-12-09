@@ -55,7 +55,10 @@ const stateVolumeAudience = "statevolume-plugin.ate.dev"
 //
 // TODO: have workers advertise the forms they accept when they register.
 var stateVolumeForms = map[string][]statevolume.VolumeForm{
-	sandboxclass.MicroVM: {statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+	sandboxclass.MicroVM: {
+		statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
+		statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
+	},
 }
 
 // workerStateVolumeForms maps a plugin API form to the worker's.
@@ -221,10 +224,14 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 
 // checkStateVolumeAttachment checks what the driver returned: one of the
 // forms atelet offered, at an absolute, clean path under nodepath.BasePath,
-// which is the only part of the node a worker reaches.
+// which is the only part of the node a worker reaches. A form the guest
+// mounts needs its filesystem type.
 func checkStateVolumeAttachment(a *statevolume.VolumeAttachment, offered []statevolume.VolumeForm) (*stateVolumeAttachment, error) {
 	if !slices.Contains(offered, a.GetForm()) {
 		return nil, fmt.Errorf("form %v was not offered", a.GetForm())
+	}
+	if a.GetForm() != statevolume.VolumeForm_VOLUME_FORM_HOST_DIR && a.GetFstype() == "" {
+		return nil, fmt.Errorf("form %v has no filesystem type", a.GetForm())
 	}
 	p := a.GetPath()
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p || !nodepath.UnderBasePath(p) {

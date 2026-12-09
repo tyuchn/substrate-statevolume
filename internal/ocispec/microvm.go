@@ -55,6 +55,10 @@ type MicroVMOptions struct {
 	// staged into the share.
 	ActorDirs     *ateworkerpb.ActorDirs
 	ContainerName string
+	// GuestDurableDir is the guest directory that holds the durable-dir
+	// volumes, when the guest mounts them from a device of its own. Empty
+	// when they come through the share.
+	GuestDurableDir string
 }
 
 // ShapeMicroVM repoints volume bind mounts to guest share paths, applies
@@ -68,7 +72,7 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 		if m.Type != "bind" {
 			continue
 		}
-		src, err := guestVolumeSource(m.Source, o.ActorDirs, o.ContainerName)
+		src, err := guestVolumeSource(m.Source, o)
 		if err != nil {
 			return fmt.Errorf("mount %q: %w", m.Destination, err)
 		}
@@ -141,9 +145,14 @@ func mergeKataResources(from *specs.LinuxResources) *specs.LinuxResources {
 }
 
 // guestVolumeSource maps a volume's host directory to its guest path.
-func guestVolumeSource(hostPath string, actorDirs *ateworkerpb.ActorDirs, containerName string) (string, error) {
+func guestVolumeSource(hostPath string, o MicroVMOptions) (string, error) {
+	actorDirs, containerName := o.ActorDirs, o.ContainerName
+	durable := path.Join(GuestSharedDir, ShareDurable)
+	if o.GuestDurableDir != "" {
+		durable = o.GuestDurableDir
+	}
 	for _, staged := range []struct{ host, guest string }{
-		{actorDirs.GetDurableDirVolumeMountsDir(), path.Join(GuestSharedDir, ShareDurable)},
+		{actorDirs.GetDurableDirVolumeMountsDir(), durable},
 		{actorDirs.GetExternalVolumeMountsDir(), path.Join(GuestSharedDir, ShareCSI)},
 		{actorDirs.GetSystemInfoVolumeRootsDir(), path.Join(GuestSharedDir, ShareSystemInfo)},
 		{imagecache.ImageVolumeMountPath(filepath.Join(actorDirs.GetOciBundleDir(), containerName), ""), path.Join(GuestSharedDir, GuestContainerID(containerName), ShareVolumes)},

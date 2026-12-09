@@ -27,14 +27,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/containerd/ttrpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/child"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/third_party/kata/agentpb"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/apierror"
@@ -342,6 +346,125 @@ func TestCheckpointWaitReadyCap(t *testing.T) {
 					}
 				}
 			})
+		})
+	}
+}
+
+// agentRecordingDestroy is a guest agent that counts DestroySandbox calls and
+// runs onDestroy for each.
+func agentRecordingDestroy(t *testing.T, onDestroy func()) (*agentConn, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	agent, _ := startFakeKataAgent(t, map[string]ttrpc.Method{
+		"DestroySandbox": func(_ context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+			if err := unmarshal(&agentpb.DestroySandboxRequest{}); err != nil {
+				return nil, err
+			}
+			calls.Add(1)
+			if onDestroy != nil {
+				onDestroy()
+			}
+			return &emptypb.Empty{}, nil
+		},
+	})
+	return agent, &calls
+}
+
+// The VMM exits when the guest powers off. The shutdown waits for that, and
+// marks the exit as expected so it is not reported as a crash.
+func TestShutDownGuest(t *testing.T) {
+	t.Run("waits for the VMM to exit", func(t *testing.T) {
+		ra := liveVM(t)
+		ra.guestAgent, _ = agentRecordingDestroy(t, func() { go ra.chProc.Stop() })
+		if err := (&AteWorkerService{}).shutDownGuest(t.Context(), ra); err != nil {
+			t.Fatalf("shutDownGuest: %v", err)
+		}
+		select {
+		case <-ra.chProc.Done():
+		default:
+			t.Error("shutDownGuest returned before the VMM exited")
+		}
+		if !ra.stopping.Load() {
+			t.Error("the VMM's exit would be reported as a crash")
+		}
+	})
+
+	t.Run("a guest that stays up is an error", func(t *testing.T) {
+		ra := liveVM(t)
+		agent, calls := agentRecordingDestroy(t, nil)
+		ra.guestAgent = agent
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if err := (&AteWorkerService{}).shutDownGuest(ctx, ra); err == nil {
+			t.Fatal("shutDownGuest succeeded with the VMM still running")
+		}
+		if calls.Load() != 1 {
+			t.Errorf("DestroySandbox calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("no agent to ask", func(t *testing.T) {
+		if err := (&AteWorkerService{}).shutDownGuest(t.Context(), liveVM(t)); apierror.Code(err) != codes.FailedPrecondition {
+			t.Errorf("shutDownGuest = %v, want %v", err, codes.FailedPrecondition)
+		}
+	})
+}
+
+// A checkpoint that discards the guest must have the guest sync a state
+// volume it mounts, which the shutdown does and a pause does not. A MEMORY
+// checkpoint keeps the guest, so it pauses.
+func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
+	image := &ateworkerpb.StateVolume{
+		Form:   ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
+		Path:   "/var/lib/ate/state-volumes/" + testActor.UID + "/data.img",
+		Fstype: "ext4",
+	}
+	hostDir := &ateworkerpb.StateVolume{
+		Form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR,
+		Path: "/var/lib/ate/state-volumes/" + testActor.UID + "/mnt",
+	}
+	for _, tc := range []struct {
+		name         string
+		volume       *ateworkerpb.StateVolume
+		fidelity     ateworkerpb.SnapshotFidelity
+		wantShutdown bool
+	}{
+		{"image at ROOTFS", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, true},
+		{"image at MEMORY", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, false},
+		{"host directory at ROOTFS", hostDir, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
+		{"no volume at ROOTFS", nil, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ra := liveVM(t)
+			// The VMM answers pings and nothing else, so a pause fails.
+			ra.apiSocket = serveVMMPing(t)
+			agent, calls := agentRecordingDestroy(t, nil)
+			ra.guestAgent = agent
+			s := &AteWorkerService{
+				locks:       actorlock.New(),
+				inFlight:    actorlock.NewInFlight(),
+				actors:      map[string]*hostedActor{testActor.UID: {attribution: testActor, usage: testActivation()}},
+				tunnel:      testTunnel(t),
+				actorLogger: actorlog.NewActorLogger(io.Discard, false),
+			}
+			s.setRunningVM(testActor.UID, ra)
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			_, err := s.CheckpointWorkload(ctx, &ateworkerpb.CheckpointWorkloadRequest{
+				Atespace:    testActor.Ref.Atespace,
+				ActorName:   testActor.Ref.Name,
+				ActorUid:    testActor.UID,
+				Spec:        testSpec(),
+				ActorDirs:   testDirs(),
+				Fidelity:    tc.fidelity,
+				StateVolume: tc.volume,
+			})
+			if err == nil || !strings.Contains(err.Error(), "while pausing guest") {
+				t.Fatalf("CheckpointWorkload = %v, want it to fail stopping the guest", err)
+			}
+			if got := calls.Load() == 1; got != tc.wantShutdown {
+				t.Errorf("guest shut down = %v, want %v (err: %v)", got, tc.wantShutdown, err)
+			}
 		})
 	}
 }

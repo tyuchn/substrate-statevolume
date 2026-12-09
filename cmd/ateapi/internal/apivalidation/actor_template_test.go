@@ -260,11 +260,58 @@ func TestValidateCreateActorTemplateRequest(t *testing.T) {
 			field.Required(field.NewPath("actor_template", "resources", "limits", "cpu_millicores"), ""),
 			field.Required(field.NewPath("actor_template", "resources", "limits", "memory_bytes"), ""),
 		},
+	}, {
+		"valid state volume",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.SnapshotConfig.GoldenSnapshotConfig = &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED}
+			tmpl.SnapshotConfig.StateVolume = &ateapi.StateVolumeConfig{CapacityBytes: 1 << 30, Parameters: map[string]string{"tier": "rapid"}}
+		})},
+		nil,
+	}, {
+		"state volume with golden snapshots enabled",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.SnapshotConfig.GoldenSnapshotConfig = &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED}
+			tmpl.SnapshotConfig.StateVolume = &ateapi.StateVolumeConfig{CapacityBytes: 1 << 30}
+		})},
+		field.ErrorList{field.Forbidden(field.NewPath("actor_template", "snapshot_config", "state_volume"), "")},
+	}, {
+		"state volume with golden snapshots left at their default",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.SnapshotConfig.StateVolume = &ateapi.StateVolumeConfig{CapacityBytes: 1 << 30}
+		})},
+		field.ErrorList{field.Forbidden(field.NewPath("actor_template", "snapshot_config", "state_volume"), "")},
+	}, {
+		"state volume without a capacity",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.SnapshotConfig.GoldenSnapshotConfig = &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED}
+			tmpl.SnapshotConfig.StateVolume = &ateapi.StateVolumeConfig{}
+		})},
+		field.ErrorList{field.Required(field.NewPath("actor_template", "snapshot_config", "state_volume", "capacity_bytes"), "")},
+	}, {
+		"state volume with a negative capacity",
+		&ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.SnapshotConfig.GoldenSnapshotConfig = &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED}
+			tmpl.SnapshotConfig.StateVolume = &ateapi.StateVolumeConfig{CapacityBytes: -1}
+		})},
+		field.ErrorList{field.Invalid(field.NewPath("actor_template", "snapshot_config", "state_volume", "capacity_bytes"), nil, "").WithOrigin("minimum")},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			want := tt.want
 			var wantWithPreview map[string]field.ErrorList
+			if tt.req.GetActorTemplate().GetSnapshotConfig().GetStateVolume() != nil {
+				// With the gate off the field is forbidden, and the rules
+				// inside it do not run. The rule that spans golden snapshots
+				// still does.
+				stateVolume := field.NewPath("actor_template", "snapshot_config", "state_volume")
+				want = field.ErrorList{field.Forbidden(stateVolume, "")}
+				for _, e := range tt.want {
+					if e.Field == stateVolume.String() {
+						want = append(want, e)
+					}
+				}
+				wantWithPreview = map[string]field.ErrorList{"StateVolumes": tt.want, "ALL": tt.want}
+			}
 			if tt.req.GetActorTemplate().GetGoldenEgressPolicy() != nil {
 				want = field.ErrorList{field.Forbidden(field.NewPath("actor_template", "golden_egress_policy"), "")}
 				wantWithPreview = map[string]field.ErrorList{"GoldenEgressPolicy": tt.want, "ALL": tt.want}

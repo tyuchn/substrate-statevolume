@@ -91,6 +91,9 @@ func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.Acto
 		} else if err := w.ensureVolumesDeleted(ctx, actor, actorTemplate); err != nil {
 			errs = append(errs, fmt.Errorf("while deleting volumes: %w", err))
 		}
+		if err := w.ensureStateVolumeDeleted(ctx, actor); err != nil {
+			errs = append(errs, fmt.Errorf("while deleting the state volume: %w", err))
+		}
 	} else {
 		slog.WarnContext(ctx, "skipping releasing worker and deleting volumes due to atelet termination or volume detachment failure",
 			slog.Any("actor", actorRef),

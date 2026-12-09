@@ -24,6 +24,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/scheduling"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
@@ -116,6 +117,9 @@ type ActorWorkflow struct {
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
 	gates                   *preview.Gates
+	// stateVolumePlugin creates and deletes actors' state volumes. nil when
+	// ate-api-server has no state volume plugin.
+	stateVolumePlugin statevolume.ControlProviderClient
 }
 
 // NewActorWorkflow creates a new ActorWorkflow. instruments may be nil.
@@ -132,6 +136,7 @@ func NewActorWorkflow(
 	pluginRegistry VolumePluginRegistry,
 	objectStorePlugin objectstore.ControlProviderClient,
 	gates *preview.Gates,
+	stateVolumePlugin statevolume.ControlProviderClient,
 ) *ActorWorkflow {
 	return &ActorWorkflow{
 		store:                store,
@@ -143,6 +148,7 @@ func NewActorWorkflow(
 		pluginRegistry:       pluginRegistry,
 		objectStorePlugin:    objectStorePlugin,
 		gates:                gates,
+		stateVolumePlugin:    stateVolumePlugin,
 	}
 }
 

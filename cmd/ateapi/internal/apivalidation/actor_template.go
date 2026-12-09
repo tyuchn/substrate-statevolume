@@ -62,6 +62,11 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 	if value.GetGoldenEgressPolicy() != nil && value.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
 		errs = append(errs, field.Forbidden(fldPath.Child("golden_egress_policy"), "requires golden snapshots to be enabled"))
 	}
+	// An actor created from the golden tag would need a copy of the golden
+	// actor's state volume, which tags do not hold yet.
+	if value.GetSnapshotConfig().GetStateVolume() != nil && value.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+		errs = append(errs, field.Forbidden(fldPath.Child("snapshot_config", "state_volume"), "requires golden snapshots to be disabled"))
+	}
 	declared := make(map[string]bool, len(value.GetVolumes()))
 	for _, vol := range value.GetVolumes() {
 		declared[vol.GetName()] = true
@@ -80,6 +85,10 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 		}
 	}
 	return errs
+}
+
+func ValidateCustom_StateVolumeConfig_Parameters(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ map[string]string) field.ErrorList {
+	return resources.ValidateCSIParameters(fldPath, value)
 }
 
 func ValidateCustom_VolumeMount_MountPath(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {

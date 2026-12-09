@@ -84,4 +84,11 @@ Lets each `ActorTemplate` store actor snapshots under its own object-storage URI
 - Version: introduced in v1.0 (off by default).
 - Docs: [Snapshot Storage Layout](api-guide.md#snapshot-storage-layout), [Snapshot storage](../guides/operator-install.md#snapshot-storage)
 
+### `StateVolumes`
+
+Lets an `ActorTemplate` keep each actor's rootfs changes and durable-dir volumes on a per-actor volume from the cluster's state volume plugin (`snapshot_config.state_volume`) instead of in the actor's snapshots.
+
+- Enable: `--preview=StateVolumes` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.2 (off by default).
+
 <!-- END GENERATED: preview-gates -->

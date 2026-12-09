@@ -87,6 +87,10 @@ const (
 	// field and snapshots are stored under ate-api-server's
 	// --snapshot-location.
 	GatePerTemplateSnapshotLocation Gate = "PerTemplateSnapshotLocation"
+
+	// GateStateVolumes controls whether an ActorTemplate may set
+	// snapshotConfig.state_volume.
+	GateStateVolumes Gate = "StateVolumes"
 )
 
 // All is the pseudo-gate name that enables every known gate.
@@ -146,6 +150,11 @@ var realGates = map[Gate]GateInfo{
 			{Title: "Snapshot Storage Layout", Path: "api-guide.md#snapshot-storage-layout"},
 			{Title: "Snapshot storage", Path: "../guides/operator-install.md#snapshot-storage"},
 		},
+	},
+	GateStateVolumes: {
+		IntroducedIn: "v1.2",
+		ClientOptIn:  true,
+		Description:  "Lets an `ActorTemplate` keep each actor's rootfs changes and durable-dir volumes on a per-actor volume from the cluster's state volume plugin (`snapshot_config.state_volume`) instead of in the actor's snapshots.",
 	},
 }
 

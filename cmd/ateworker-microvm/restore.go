@@ -108,6 +108,10 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err := validateRuntimeAssetPaths(req.GetActorUid(), req.GetActorDirs(), req.GetRuntimeAssetPaths()); err != nil {
 		return nil, err
 	}
+	storage, err := resolveActorStorage(req.GetActorDirs(), req.GetStateVolume())
+	if err != nil {
+		return nil, err
+	}
 	if !s.locks.Lock(ctx, req.GetActorUid()) {
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
@@ -134,10 +138,17 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		assetPaths:       req.GetRuntimeAssetPaths(),
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+		storage:          storage,
 	}
 	restoreDir := p.actorDirs.GetRestoreDir()
-	durableDir := p.actorDirs.GetDurableDirVolumeMountsDir()
 	tStart := time.Now()
+
+	// Checked before the previous activation ends, so a snapshot this actor
+	// cannot restore changes nothing.
+	fromVolume, err := storage.restoresFromVolume(restoreDir)
+	if err != nil {
+		return nil, err
+	}
 
 	attribution := p.actorAttribution()
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor restoring", attribution)
@@ -167,15 +178,21 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 
 	// Restore the durable-dir volumes before anything can observe them: for MEMORY
 	// that means before the share's virtiofsd starts, for the lower fidelities
-	// before the workload cold-starts.
-	if hasDurableVolumes(p.containers) {
-		if err := untarDurableVolumes(durableDir, restoreDir, durableVolumeNames(p.containers)); err != nil {
+	// before the workload cold-starts. A snapshot taken with a state volume
+	// has no archives: the volume holds the durable-dir volumes as they were.
+	// A snapshot with archives replaces what the volume holds.
+	if err := storage.prepareVolumeDirs(durableVolumeNames(p.containers), !fromVolume); err != nil {
+		return nil, err
+	}
+	if hasDurableVolumes(p.containers) && !fromVolume {
+		if err := untarDurableVolumes(storage.durableDir, restoreDir, durableVolumeNames(p.containers)); err != nil {
 			return nil, err
 		}
 	}
 
 	switch scope := req.GetFidelity(); scope {
 	case ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY:
+		p.keepRootfsUpper = fromVolume
 		if err := s.restoreMemoryFidelity(ctx, p, scope, restoreDir, req.GetPreserveRestoreDir(), tStart); err != nil {
 			return nil, err
 		}
@@ -185,6 +202,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		// from the snapshot instead of starting from a pristine dir, overlapped
 		// with its bundle preparation like the MEMORY path does.
 		p.rootfsUpperSnapshotDir = restoreDir
+		p.keepRootfsUpper = fromVolume
 		if err := s.coldBootActorRetrying(ctx, p); err != nil {
 			return nil, err
 		}
@@ -255,7 +273,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 			if cleanupErr := s.tunnel.Deactivate(cleanupCtx, p.attribution()); cleanupErr != nil {
 				slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Restore failure", slog.Any("err", cleanupErr))
 			}
-			s.cleanupFailedRestoreRootfs(cleanupCtx, actorUID, p.actorDirs)
+			s.cleanupFailedRestoreRootfs(cleanupCtx, actorUID, p.actorDirs, p.storage)
 		}
 	}()
 	s.cleanupSandboxState(ctx, actorUID)
@@ -288,7 +306,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	untarDone := make(chan error, 1)
 	untarJoined := false
 	go func() {
-		untarDone <- untarRootfsUpper(rootfsUpperDir(p.actorDirs), restoreDir, containerNames(p.containers))
+		untarDone <- stageRootfsUpper(p.storage.upperDir, restoreDir, p.keepRootfsUpper, containerNames(p.containers))
 	}()
 	defer func() {
 		if !untarJoined {
@@ -304,7 +322,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// deterministic unpack of the same image at the same <cid>/rootfs path
 	// (plus, for merged rootfs, the upper re-materialized from the tar).
 	containers := p.containers
-	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, containers)
+	ctrs, err := s.buildActorContainers(p.actorUID, p.storage.actorDirs(p.actorDirs), containers)
 	if err != nil {
 		return err
 	}
@@ -323,7 +341,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		return err
 	}
 	defer leaf.Close()
-	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, ctrs, containers, leaf.SysProcAttr())
+	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, p.storage, ctrs, containers, leaf.SysProcAttr())
 	if err != nil {
 		return err
 	}
@@ -518,6 +536,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		// shutdown with InvalidContainerId, so these must be what the guest runs.
 		workloadIDs: workloadIDs(ctrs),
 		guestAgent:  guestAC,
+		storage:     p.storage,
 	}
 
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
@@ -558,11 +577,14 @@ func maybeDropStagedMemoryImage(ctx context.Context, restoreDir, memMode string,
 // sandbox state (detaching the merged rootfs overlays), removes the rootfs
 // upper dir re-materialized from the snapshot, and detaches the bundle rootfs
 // overlays mounted by buildActorContainers. The caller must have stopped the
-// actor's VMM and virtiofsd and drained the upper dir's untar first.
-func (s *AteWorkerService) cleanupFailedRestoreRootfs(ctx context.Context, actorUID string, actorDirs *ateworkerpb.ActorDirs) {
+// actor's VMM and virtiofsd and drained the upper dir's untar first. An upper
+// on the actor's state volume stays.
+func (s *AteWorkerService) cleanupFailedRestoreRootfs(ctx context.Context, actorUID string, actorDirs *ateworkerpb.ActorDirs, st actorStorage) {
 	s.cleanupSandboxState(ctx, actorUID)
-	if err := os.RemoveAll(rootfsUpperDir(actorDirs)); err != nil {
-		slog.WarnContext(ctx, "Failed to remove rootfs upper dir after Restore failure", slog.String("actorUID", actorUID), slog.Any("err", err))
+	if !st.onVolume {
+		if err := os.RemoveAll(st.upperDir); err != nil {
+			slog.WarnContext(ctx, "Failed to remove rootfs upper dir after Restore failure", slog.String("actorUID", actorUID), slog.Any("err", err))
+		}
 	}
 	if err := imagecache.UnmountBundlesUnder(actorDirs.GetOciBundleDir()); err != nil {
 		slog.WarnContext(ctx, "Failed to unmount bundle rootfs overlays after Restore failure", slog.String("actorUID", actorUID), slog.Any("err", err))

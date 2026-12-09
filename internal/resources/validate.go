@@ -218,6 +218,20 @@ func ValidateSandboxClass(fldPath *field.Path, value string) field.ErrorList {
 	return field.ErrorList{field.NotSupported(fldPath, value, sandboxclass.All())}
 }
 
+// ValidateStateVolume requires the volume's path to be an absolute, clean path
+// under nodepath.BasePath, the only part of the node a worker can reach.
+func ValidateStateVolume(volume *ateworkerpb.StateVolume, fldPath *field.Path) field.ErrorList {
+	p := volume.GetPath()
+	pathFld := fldPath.Child("path")
+	if errs := validateAbsDir(p, pathFld); len(errs) > 0 {
+		return errs
+	}
+	if p != "" && !nodepath.UnderBasePath(p) {
+		return field.ErrorList{field.Invalid(pathFld, p, "must be under "+nodepath.BasePath)}
+	}
+	return nil
+}
+
 func validateAbsDir(dir string, fldPath *field.Path) field.ErrorList {
 	if dir == "" {
 		return nil // required is enforced by tags

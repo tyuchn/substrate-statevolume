@@ -66,7 +66,7 @@ func (s *AteWorkerService) watchVM(attribution resources.ActorAttribution, actor
 	ours := s.runningVM(attribution.UID) == ra && !ra.stopping.Load()
 	if ours {
 		hosted := s.lookupActor(attribution.UID)
-		if err := s.terminateWorkload(ctx, attribution, actorDirs); err != nil {
+		if err := s.terminateWorkload(ctx, attribution, actorDirs, ra.storage); err != nil {
 			slog.WarnContext(ctx, "Failed to tear down the dead micro-VM", slog.String("actorUID", attribution.UID), slog.Any("err", err))
 		}
 		// not measured first: the guest is gone

@@ -115,7 +115,7 @@ func TestStageRootfsUpper(t *testing.T) {
 		if err := os.Rename(stale, rootfsUpperDir(dirs)); err != nil {
 			t.Fatal(err)
 		}
-		if err := stageRootfsUpper(dirs, "", containers); err != nil {
+		if err := stageRootfsUpper(rootfsUpperDir(dirs), "", false, containers); err != nil {
 			t.Fatalf("stageRootfsUpper: %v", err)
 		}
 		entries, err := os.ReadDir(rootfsUpperDir(dirs))
@@ -130,7 +130,7 @@ func TestStageRootfsUpper(t *testing.T) {
 		if err := os.Rename(stale, rootfsUpperDir(dirs)); err != nil {
 			t.Fatal(err)
 		}
-		if err := stageRootfsUpper(dirs, snapshotDir, containers); err != nil {
+		if err := stageRootfsUpper(rootfsUpperDir(dirs), snapshotDir, false, containers); err != nil {
 			t.Fatalf("stageRootfsUpper: %v", err)
 		}
 		got, err := os.ReadFile(filepath.Join(rootfsUpperDir(dirs), "app_ovl/fs/home/agent/notes.txt"))
@@ -139,6 +139,20 @@ func TestStageRootfsUpper(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(rootfsUpperDir(dirs), "app_ovl/fs/stale.txt")); !os.IsNotExist(err) {
 			t.Errorf("stale content survived staging from a snapshot (stat err = %v), want it wiped", err)
+		}
+	})
+
+	t.Run("kept on a state volume", func(t *testing.T) {
+		upper := upperDirWith(t, map[string]string{"app_ovl/fs/kept.txt": "on the volume"})
+		if err := stageRootfsUpper(upper, snapshotDir, true, containers); err != nil {
+			t.Fatalf("stageRootfsUpper: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(upper, "app_ovl/fs/kept.txt"))
+		if err != nil || string(got) != "on the volume" {
+			t.Errorf("upper content = %q, %v; want it left as the volume holds it", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(upper, "app_ovl/fs/home")); !os.IsNotExist(err) {
+			t.Errorf("the snapshot's upper was extracted over the volume's (stat err = %v)", err)
 		}
 	})
 }

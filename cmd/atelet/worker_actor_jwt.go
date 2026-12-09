@@ -51,12 +51,15 @@ type cachedWorkerActorJWT struct {
 // scoped to the actor, so atelet sends one with every snapshot transfer.
 type workerActorJWTs struct {
 	workers ateapi.WorkerServiceClient
-	now     func() time.Time
-	cache   *lru.Cache
+	// audience is the plugin API the JWTs are for.
+	audience string
+	now      func() time.Time
+	cache    *lru.Cache
 }
 
+// newWorkerActorJWTs mints JWTs for the object-store plugin.
 func newWorkerActorJWTs(workers ateapi.WorkerServiceClient) *workerActorJWTs {
-	return &workerActorJWTs{workers: workers, now: time.Now, cache: lru.New(workerActorJWTCacheSize)}
+	return &workerActorJWTs{workers: workers, audience: actorauthz.Audience, now: time.Now, cache: lru.New(workerActorJWTCacheSize)}
 }
 
 // get returns a JWT for the actor. The cache serves it while more than
@@ -78,7 +81,7 @@ func (j *workerActorJWTs) get(ctx context.Context, actor actorRef) (string, erro
 	resp, err := j.workers.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
 		Actor:     &ateapi.ObjectRef{Atespace: actor.atespace, Name: actor.name},
 		ActorUid:  actor.uid,
-		Audiences: []string{actorauthz.Audience},
+		Audiences: []string{j.audience},
 	})
 	switch status.Code(err) {
 	case codes.OK:

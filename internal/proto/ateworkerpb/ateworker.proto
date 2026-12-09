@@ -573,6 +573,10 @@ message CheckpointWorkloadResponse {
 
   // Capabilities required to restore the written snapshot.
   SnapshotCapabilities capabilities = 3;
+
+  // Whether the snapshot leaves out what the actor's state volume holds. A
+  // restore of it needs the volume as it was at this checkpoint.
+  bool on_state_volume = 4;
 }
 
 // SnapshotCapabilities declares opaque internal capability tokens required to

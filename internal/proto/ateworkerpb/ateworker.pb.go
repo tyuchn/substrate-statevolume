@@ -1692,7 +1692,10 @@ type CheckpointWorkloadResponse struct {
 	// actor at VOLUMES fidelity on its own. Empty when the capture holds no durable data.
 	DataSnapshotFiles []string `protobuf:"bytes,2,rep,name=data_snapshot_files,json=dataSnapshotFiles,proto3" json:"data_snapshot_files,omitempty"`
 	// Capabilities required to restore the written snapshot.
-	Capabilities  *SnapshotCapabilities `protobuf:"bytes,3,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	Capabilities *SnapshotCapabilities `protobuf:"bytes,3,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	// Whether the snapshot leaves out what the actor's state volume holds. A
+	// restore of it needs the volume as it was at this checkpoint.
+	OnStateVolume bool `protobuf:"varint,4,opt,name=on_state_volume,json=onStateVolume,proto3" json:"on_state_volume,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1746,6 +1749,13 @@ func (x *CheckpointWorkloadResponse) GetCapabilities() *SnapshotCapabilities {
 		return x.Capabilities
 	}
 	return nil
+}
+
+func (x *CheckpointWorkloadResponse) GetOnStateVolume() bool {
+	if x != nil {
+		return x.OnStateVolume
+	}
+	return false
 }
 
 // SnapshotCapabilities declares opaque internal capability tokens required to
@@ -2529,11 +2539,12 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\n" +
 	"actor_dirs\x18\t \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\x129\n" +
 	"\fstate_volume\x18\n" +
-	" \x01(\v2\x16.ateworker.StateVolumeR\vstateVolume\"\xb8\x01\n" +
+	" \x01(\v2\x16.ateworker.StateVolumeR\vstateVolume\"\xe0\x01\n" +
 	"\x1aCheckpointWorkloadResponse\x12%\n" +
 	"\x0esnapshot_files\x18\x01 \x03(\tR\rsnapshotFiles\x12.\n" +
 	"\x13data_snapshot_files\x18\x02 \x03(\tR\x11dataSnapshotFiles\x12C\n" +
-	"\fcapabilities\x18\x03 \x01(\v2\x1f.ateworker.SnapshotCapabilitiesR\fcapabilities\"2\n" +
+	"\fcapabilities\x18\x03 \x01(\v2\x1f.ateworker.SnapshotCapabilitiesR\fcapabilities\x12&\n" +
+	"\x0fon_state_volume\x18\x04 \x01(\bR\ronStateVolume\"2\n" +
 	"\x14SnapshotCapabilities\x12\x1a\n" +
 	"\brequired\x18\x01 \x03(\tR\brequired\"\xee\x06\n" +
 	"\x16RestoreWorkloadRequest\x12\x1a\n" +

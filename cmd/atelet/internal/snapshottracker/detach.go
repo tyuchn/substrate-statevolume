@@ -166,6 +166,9 @@ func (t *Tracker) finishDetach(ctx context.Context, actorUID string, op *actorOp
 		// finished.
 		err = ctx.Err()
 	}
+	if err == nil && t.release != nil {
+		err = t.release(ctx, actorUID)
+	}
 	if err == nil {
 		err = actordirs.RemoveActorFilesExceptState(actorUID)
 	}

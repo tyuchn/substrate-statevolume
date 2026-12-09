@@ -632,6 +632,30 @@ message RunRequest {
   // +k8s:optional
   // +k8s:format=k8s-uuid
   string activation_uid = 13;
+
+  // Set when the actor has a state volume. atelet prepares it on this node
+  // before it starts the workload, which starts with the volume emptied.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 14;
+}
+
+// StateVolume is an actor's state volume, as the control plane recorded it
+// when the driver created it.
+message StateVolume {
+  // The driver's handle for the volume.
+  //
+  // +k8s:required
+  // +k8s:maxLength=256
+  // +k8s:format=ate-volume-storage-id
+  string volume_handle = 1;
+
+  // volume_context is the driver's metadata for the volume. Its entries are
+  // the driver's own, so the map is only bounded, not validated.
+  //
+  // +k8s:optional
+  // +k8s:customValidation # at most 40 KiB in total, as for an external volume
+  map<string, string> volume_context = 2;
 }
 
 // EgressGateway configures tunneled egress for one actor activation.
@@ -1318,6 +1342,14 @@ message RestoreRequest {
   // +k8s:optional
   // +k8s:format=k8s-uuid
   string activation_uid = 13;
+
+  // Set when the actor has a state volume. atelet prepares it on this node
+  // before it restores the workload. If the snapshot was taken with the
+  // volume and the driver has restore points, atelet has the driver reset the
+  // volume to the snapshot's.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 14;
 }
 
 message RestoreResponse {

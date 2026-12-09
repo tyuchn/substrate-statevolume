@@ -106,6 +106,10 @@ type sandboxAssetsRecord struct {
 	// is knowable from the manifest alone. Empty in the on-node record written at
 	// Run/Restore.
 	Fidelity string `json:"fidelity,omitempty"`
+	// OnStateVolume is whether the snapshot leaves out what the actor's state
+	// volume holds, as reported by CheckpointWorkloadResponse. A restore then
+	// needs the volume as it was at the checkpoint.
+	OnStateVolume bool `json:"onStateVolume,omitempty"`
 	// BootID is the node's boot ID when atelet wrote this local copy of the
 	// snapshot. Not every file of a local copy is synced to disk, so one
 	// written before the node last rebooted may be torn and is deleted on

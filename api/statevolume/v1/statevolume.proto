@@ -1,0 +1,224 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package substrate.statevolume.v1;
+
+option go_package = "go.ate.dev/substrate/api/statevolume/v1;statevolume";
+
+// ControlProvider is the plugin API a storage platform implements for the
+// control plane. ate-api-server calls it to manage the state volume of each
+// actor: one volume per actor that holds the actor's rootfs changes and
+// durable-dir volumes while the actor is suspended. A volume outlives the
+// node it was last used on.
+//
+// Every RPC is idempotent.
+service ControlProvider {
+  // CreateVolume creates an empty volume. A call that repeats the name of an
+  // existing volume returns that volume.
+  rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse) {}
+
+  // CloneVolume creates a volume that starts with the contents and restore
+  // points of source_volume_handle. The source must not be prepared on any
+  // node. A call that repeats the name of an existing volume returns that
+  // volume. It returns NOT_FOUND if the source does not exist.
+  rpc CloneVolume(CloneVolumeRequest) returns (CloneVolumeResponse) {}
+
+  // DeleteVolume deletes a volume and its restore points. Deleting an absent
+  // volume succeeds.
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse) {}
+}
+
+// NodeProvider is the plugin API a storage platform implements on every node.
+// atelet calls it to make an actor's state volume usable by the worker that
+// runs the actor, and to make it durable when the actor is suspended.
+//
+// Every RPC is idempotent.
+service NodeProvider {
+  // GetCapabilities reports what the driver can do on this node.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse) {}
+
+  // PrepareVolume makes the volume usable on this node in one of the forms
+  // the caller accepts. It returns FAILED_PRECONDITION if the driver offers
+  // none of them here, or if another node holds the volume and force_takeover
+  // is not set. Preparing a volume that is already prepared for the same
+  // actor returns the same attachment.
+  rpc PrepareVolume(PrepareVolumeRequest) returns (PrepareVolumeResponse) {}
+
+  // FlushVolume returns once everything written to the volume is durable.
+  // The caller has stopped the actor's writes before it calls.
+  rpc FlushVolume(FlushVolumeRequest) returns (FlushVolumeResponse) {}
+
+  // ReleaseVolume undoes PrepareVolume, so the volume can be prepared on
+  // another node. Releasing a volume that is not prepared succeeds.
+  rpc ReleaseVolume(ReleaseVolumeRequest) returns (ReleaseVolumeResponse) {}
+}
+
+message CreateVolumeRequest {
+  // The caller's name for the volume. Required.
+  string name = 1;
+
+  // The volume's size in bytes. Required.
+  int64 capacity_bytes = 2;
+
+  // Driver-specific parameters.
+  map<string, string> parameters = 3;
+}
+
+message CreateVolumeResponse {
+  // The driver's handle for the volume. The caller stores it and passes it
+  // back unchanged.
+  string volume_handle = 1;
+
+  // Driver-defined attributes the caller passes to PrepareVolume.
+  map<string, string> volume_context = 2;
+}
+
+message CloneVolumeRequest {
+  // The caller's name for the new volume. Required.
+  string name = 1;
+
+  // The volume to clone. Required.
+  string source_volume_handle = 2;
+
+  // Driver-specific parameters.
+  map<string, string> parameters = 3;
+}
+
+message CloneVolumeResponse {
+  string volume_handle = 1;
+  map<string, string> volume_context = 2;
+}
+
+message DeleteVolumeRequest {
+  string volume_handle = 1;
+}
+
+message DeleteVolumeResponse {}
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  // The forms the driver can deliver a volume in on this node.
+  repeated VolumeForm supported_forms = 1;
+
+  // Whether the driver records a restore point at FlushVolume and resets a
+  // volume to one at PrepareVolume.
+  bool restore_points = 2;
+}
+
+message PrepareVolumeRequest {
+  // Required.
+  string volume_handle = 1;
+
+  // The actor the volume is prepared for. Required.
+  string actor_uid = 2;
+
+  // The JWT of the actor that owns the volume, for drivers that authorize
+  // storage access per actor. It is a worker-for-actor token ate-api-server
+  // minted for the node hosting the actor, with the audience
+  // "statevolume-plugin.ate.dev". A driver without per-actor authorization
+  // ignores it.
+  string actor_jwt = 3 [ debug_redact = true ];
+
+  // A directory reserved for this actor's volume. A driver that mounts a
+  // filesystem or creates a socket does so under it. It exists.
+  string target_dir = 4;
+
+  bool read_only = 5;
+
+  // Take the volume even if another node holds it. The caller sets it only
+  // when that node is gone.
+  bool force_takeover = 6;
+
+  // The volume_context CreateVolume or CloneVolume returned.
+  map<string, string> volume_context = 7;
+
+  // The forms the actor's sandbox runtime accepts, most preferred first.
+  // Required.
+  repeated VolumeForm supported_forms = 8;
+
+  // When set, the driver resets the volume to this restore point before it
+  // returns. It returns NOT_FOUND if the volume has no such restore point,
+  // and INVALID_ARGUMENT if the driver has no restore points.
+  string restore_point = 9;
+}
+
+message PrepareVolumeResponse {
+  VolumeAttachment attachment = 1;
+}
+
+message FlushVolumeRequest {
+  string volume_handle = 1;
+  string actor_uid = 2;
+
+  // The target_dir the volume was prepared with.
+  string target_dir = 3;
+
+  // When set, the driver also records the flushed contents as a restore
+  // point of this name. A driver without restore points ignores it. The
+  // driver keeps the two newest restore points of a volume.
+  string restore_point = 4;
+}
+
+message FlushVolumeResponse {}
+
+message ReleaseVolumeRequest {
+  string volume_handle = 1;
+  string actor_uid = 2;
+
+  // The target_dir the volume was prepared with.
+  string target_dir = 3;
+}
+
+message ReleaseVolumeResponse {}
+
+// VolumeForm is how a prepared volume reaches the sandbox.
+enum VolumeForm {
+  VOLUME_FORM_UNSPECIFIED = 0;
+
+  // A vhost-user-blk Unix socket. The sandbox runtime attaches it to the
+  // guest as a block device and the guest mounts the filesystem.
+  VOLUME_FORM_VHOST_USER_BLK = 1;
+
+  // A directory on the host with the filesystem mounted by the driver.
+  VOLUME_FORM_HOST_DIR = 2;
+
+  // A filesystem image file on the host. The sandbox runtime maps it into
+  // the guest and the guest mounts the filesystem.
+  VOLUME_FORM_RAW_IMAGE = 3;
+
+  // A block device node on the host.
+  VOLUME_FORM_HOST_BLOCK_DEV = 4;
+}
+
+// VolumeAttachment describes a prepared volume. atelet passes it to the
+// worker without reading anything but the form.
+message VolumeAttachment {
+  VolumeForm form = 1;
+
+  // The socket, directory, image file or device node, by form. It is under
+  // the node directory atelet shares with workers.
+  string path = 2;
+
+  // The filesystem a guest mounts, such as "ext4" or "btrfs". Empty for
+  // VOLUME_FORM_HOST_DIR.
+  string fstype = 3;
+
+  // Mount options a guest passes when it mounts the filesystem.
+  repeated string mount_options = 4;
+
+  bool read_only = 5;
+}

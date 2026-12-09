@@ -160,6 +160,49 @@ message ActorDirs {
   string sandbox_assets_dir = 8;
 }
 
+// StateVolumeForm is how an actor's state volume reaches its sandbox. It
+// mirrors substrate.statevolume.v1.VolumeForm.
+enum StateVolumeForm {
+  STATE_VOLUME_FORM_UNSPECIFIED = 0;
+  // A vhost-user-blk socket. The guest mounts the filesystem on it.
+  STATE_VOLUME_FORM_VHOST_USER_BLK = 1;
+  // A host directory with the filesystem mounted on it.
+  STATE_VOLUME_FORM_HOST_DIR = 2;
+  // A filesystem image file. The guest mounts the filesystem in it.
+  STATE_VOLUME_FORM_RAW_IMAGE = 3;
+  // Keep this in sync with the maximums on fields of this type.
+}
+
+// StateVolume is an actor's state volume as its driver prepared it on this
+// node. atelet passes on what the driver returned. The volume holds the
+// actor's durable-dir volumes and, for a host directory, its rootfs changes,
+// so the actor's snapshots carry neither.
+//
+// +k8s:customValidation # path is an absolute, clean path under the directory atelet shares with workers
+message StateVolume {
+  // +k8s:required
+  // +k8s:minimum=1
+  // +k8s:maximum=3 # keep this in sync with the StateVolumeForm enum
+  StateVolumeForm form = 1;
+  // The socket, directory or image file, by form.
+  //
+  // +k8s:required
+  // +k8s:maxLength=4096 # PATH_MAX
+  string path = 2;
+  // The filesystem a guest mounts. Empty for a host directory.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=64
+  string fstype = 3;
+  // Options a guest mounts the filesystem with.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=16
+  // +k8s:listType=atomic
+  // +k8s:eachVal=+k8s:maxLength=256
+  repeated string mount_options = 4;
+}
+
 message TerminateWorkloadRequest {
   // +k8s:required
   // +k8s:format=k8s-short-name
@@ -187,6 +230,10 @@ message TerminateWorkloadRequest {
   WorkloadSpec spec = 7;
   // +k8s:required
   ActorDirs actor_dirs = 8;
+  // Set when the actor has a state volume.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 9;
 }
 
 message TerminateWorkloadResponse {
@@ -252,6 +299,12 @@ message RunWorkloadRequest {
   // +k8s:optional
   // +k8s:format=k8s-uuid
   string activation_uid = 13;
+
+  // Set when the actor has a state volume. The workload starts with the
+  // volume's rootfs changes and durable-dir volumes emptied.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 14;
 }
 
 // EgressGateway configures tunneled egress for one actor activation.
@@ -501,6 +554,11 @@ message CheckpointWorkloadRequest {
   SnapshotFidelity fidelity = 8;
   // +k8s:required
   ActorDirs actor_dirs = 9;
+  // Set when the actor has a state volume. The snapshot then leaves out what
+  // the volume holds.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 10;
 }
 
 message CheckpointWorkloadResponse {
@@ -594,6 +652,12 @@ message RestoreWorkloadRequest {
   // +k8s:optional
   // +k8s:format=k8s-uuid
   string activation_uid = 15;
+
+  // Set when the actor has a state volume. What the volume holds is used as
+  // it is, not restored from the snapshot.
+  //
+  // +k8s:optional
+  StateVolume state_volume = 16;
 }
 
 message RestoreWorkloadResponse {

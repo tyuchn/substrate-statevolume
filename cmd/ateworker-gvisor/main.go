@@ -677,9 +677,17 @@ func validateFidelity(fidelity ateworkerpb.SnapshotFidelity) error {
 	return resources.ToAPIError(errs)
 }
 
+// errStateVolumeUnsupported rejects a request for an actor with a state
+// volume. This runtime keeps rootfs changes and durable-dir volumes inside
+// the sandbox and has no way to put them on one.
+var errStateVolumeUnsupported = apierror.InvalidArgument("the gVisor runtime does not support state volumes")
+
 func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.RunWorkloadRequest) (resp *ateworkerpb.RunWorkloadResponse, retErr error) {
 	if err := ateworkervalidation.ValidateRunWorkloadRequest(ctx, req); err != nil {
 		return nil, err
+	}
+	if req.GetStateVolume() != nil {
+		return nil, errStateVolumeUnsupported
 	}
 	epoch, err := s.epoch.Require()
 	if err != nil {
@@ -828,6 +836,9 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworkerpb.CheckpointWorkloadRequest) (_ *ateworkerpb.CheckpointWorkloadResponse, err error) {
 	if err := ateworkervalidation.ValidateCheckpointWorkloadRequest(ctx, req); err != nil {
 		return nil, err
+	}
+	if req.GetStateVolume() != nil {
+		return nil, errStateVolumeUnsupported
 	}
 	// Taken before the lock, so prep covers the wait for it.
 	tStart := time.Now()
@@ -1127,6 +1138,9 @@ func cleanupContainers(ctx context.Context, rcmd containerRuntime, containers []
 func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb.RestoreWorkloadRequest) (resp *ateworkerpb.RestoreWorkloadResponse, retErr error) {
 	if err := ateworkervalidation.ValidateRestoreWorkloadRequest(ctx, req); err != nil {
 		return nil, err
+	}
+	if req.GetStateVolume() != nil {
+		return nil, errStateVolumeUnsupported
 	}
 	epoch, err := s.epoch.Require()
 	if err != nil {

@@ -119,6 +119,10 @@ type runningActor struct {
 	// where the VMM stayed alive and its api-socket did not answer. Guarded by
 	// AteWorkerService.locks for this actor.
 	checkpointWaitReadyFailures int
+
+	// storage is where the actor's rootfs uppers and durable-dir volumes are.
+	// Immutable once published.
+	storage actorStorage
 }
 
 // baseIDFile is a tiny snapshot file (under the checkpoint/restore dir) holding
@@ -251,6 +255,10 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err := validateRuntimeAssetPaths(req.GetActorUid(), req.GetActorDirs(), req.GetRuntimeAssetPaths()); err != nil {
 		return nil, err
 	}
+	storage, err := resolveActorStorage(req.GetActorDirs(), req.GetStateVolume())
+	if err != nil {
+		return nil, err
+	}
 	if !s.locks.Lock(ctx, req.GetActorUid()) {
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
@@ -276,6 +284,10 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		assetPaths:       req.GetRuntimeAssetPaths(),
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+		storage:          storage,
+		// A new workload starts from its image, whatever its state volume
+		// holds.
+		emptyDurableVolumes: true,
 	}
 
 	attribution := p.actorAttribution()
@@ -331,6 +343,14 @@ type actorBootParams struct {
 	// from it instead of starting from a pristine dir. A ROOTFS restore sets it
 	// to the restore dir.
 	rootfsUpperSnapshotDir string
+	// storage is where the actor's rootfs uppers and durable-dir volumes are.
+	storage actorStorage
+	// keepRootfsUpper leaves the rootfs uppers as the actor's state volume
+	// holds them. It overrides rootfsUpperSnapshotDir.
+	keepRootfsUpper bool
+	// emptyDurableVolumes removes what the actor's state volume holds of its
+	// durable-dir volumes before the boot.
+	emptyDurableVolumes bool
 }
 
 func (p actorBootParams) attribution() resources.ActorAttribution {
@@ -439,6 +459,9 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err := os.MkdirAll(kata.VMDir(actorUID), 0o700); err != nil {
 		return fmt.Errorf("while creating VM dir: %w", err)
 	}
+	if err := p.storage.prepareVolumeDirs(durableVolumeNames(containers), p.emptyDurableVolumes); err != nil {
+		return err
+	}
 
 	// Stage the host upper dir in the background (pristine, or from a ROOTFS
 	// snapshot's tars) and join it right before the overlay mounts need it,
@@ -447,7 +470,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	upperDone := make(chan error, 1)
 	upperJoined := false
 	go func() {
-		upperDone <- stageRootfsUpper(p.actorDirs, p.rootfsUpperSnapshotDir, containerNames(containers))
+		upperDone <- stageRootfsUpper(p.storage.upperDir, p.rootfsUpperSnapshotDir, p.keepRootfsUpper, containerNames(containers))
 	}()
 	defer func() {
 		if !upperJoined {
@@ -480,7 +503,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	// Prepare each container's OCI spec + record its bundle rootfs (the overlay
 	// lower the host merges under the container's writable upper).
-	ctrs, err := s.buildActorContainers(p.actorUID, p.actorDirs, containers)
+	ctrs, err := s.buildActorContainers(p.actorUID, p.storage.actorDirs(p.actorDirs), containers)
 	if err != nil {
 		return err
 	}
@@ -511,7 +534,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		return err
 	}
 	defer leaf.Close()
-	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, ctrs, containers, leaf.SysProcAttr())
+	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, p.storage, ctrs, containers, leaf.SysProcAttr())
 	if err != nil {
 		return err
 	}
@@ -625,7 +648,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		slog.Duration("wakeup_probe", time.Since(tContainers)),
 		slog.Duration("since_boot", time.Since(tBooted)))
 
-	ra := &runningActor{activationUID: p.activationUID, chProc: chProc, vfsdProc: vfsdProc, apiSocket: apiSocket, memoryBytes: p.size.MemoryBytes, baseID: actorUID, guestAgent: ac, workloadIDs: workloadIDs(ctrs)}
+	ra := &runningActor{activationUID: p.activationUID, chProc: chProc, vfsdProc: vfsdProc, apiSocket: apiSocket, memoryBytes: p.size.MemoryBytes, baseID: actorUID, guestAgent: ac, workloadIDs: workloadIDs(ctrs), storage: p.storage}
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
 		return err
 	}
@@ -697,8 +720,8 @@ func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *atew
 // wipes SharedDir) and stageRootfsUpper (which owns the upper contents). The returned virtiofsd cmd outlives this call (CH
 // demand-pages from it); the caller owns it (tracked on runningActor, killed
 // in teardownActor).
-func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRuntime, id string, actorDirs *ateworkerpb.ActorDirs, ctrs []actorContainer, containers []*ateworkerpb.Container, procAttr *syscall.SysProcAttr) (*child.Process, error) {
-	upperBase := rootfsUpperDir(actorDirs)
+func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRuntime, id string, actorDirs *ateworkerpb.ActorDirs, st actorStorage, ctrs []actorContainer, containers []*ateworkerpb.Container, procAttr *syscall.SysProcAttr) (*child.Process, error) {
+	upperBase := st.upperDir
 	for _, c := range ctrs {
 		if err := kata.StageMergedRootfs(ctx, c.bundleRootfs, upperBase, c.name, id, c.id); err != nil {
 			return nil, fmt.Errorf("while staging merged rootfs for %q: %w", c.name, err)
@@ -711,7 +734,7 @@ func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRun
 		}
 	}
 	if hasDurableVolumes(containers) {
-		if err := s.stageDurableVolumes(ctx, id, actorDirs.GetDurableDirVolumeMountsDir()); err != nil {
+		if err := s.stageDurableVolumes(ctx, id, st.durableDir); err != nil {
 			return nil, fmt.Errorf("while staging durable-dir volumes: %w", err)
 		}
 	}

@@ -137,6 +137,12 @@ func ValidateCustom_ActorDirs(_ context.Context, _ operation.Operation, fldPath 
 	return resources.ValidateActorDirs(value, fldPath)
 }
 
+// ValidateCustom_StateVolume holds the volume's path to an absolute, clean
+// path under the directory atelet shares with workers.
+func ValidateCustom_StateVolume(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateworkerpb.StateVolume) field.ErrorList {
+	return resources.ValidateStateVolume(value, fldPath)
+}
+
 func createOp() operation.Operation {
 	return operation.Operation{Type: operation.Create}
 }

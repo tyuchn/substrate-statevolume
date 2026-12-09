@@ -27,6 +27,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
@@ -83,6 +84,9 @@ type Config struct {
 
 	ObjectStorePlugin objectstore.ControlProviderClient
 	SnapshotLocation  string
+	// StateVolumePlugin creates and deletes actors' state volumes. nil when
+	// ate-api-server has no state volume plugin.
+	StateVolumePlugin statevolume.ControlProviderClient
 
 	ActorJWTIssuer      string
 	ActorJWTAuthorities localjwtauthority.Pool
@@ -162,6 +166,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.ActorIDCAs,
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
+		cfg.StateVolumePlugin,
 	)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())

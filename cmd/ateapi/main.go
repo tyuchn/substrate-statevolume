@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/spf13/pflag"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
@@ -52,6 +53,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -99,6 +101,7 @@ var (
 	drainTimeout = pflag.Duration("drain-timeout", 15*time.Second, "Deadline for the graceful gRPC drain on shutdown. In-flight RPCs still running past it are forcefully cancelled.")
 
 	objectStorePluginSocket = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/control.sock", "Unix socket of the control object-store plugin that external snapshots are deleted and copied through.")
+	stateVolumeController   = pflag.String("statevolume-controller-address", "", "Where the control state volume plugin that actors' state volumes are created and deleted through listens: the path of a Unix socket, or a gRPC target such as dns:///statevolume.example.svc:9750, which is dialed without TLS. Empty disables state volumes.")
 	snapshotLocation        = pflag.String("snapshot-location", "", "Base object-storage URI (for example gs://BUCKET/PREFIX/) that actor snapshots are stored under. For gs://, keep BUCKET and PREFIX within 338 characters together, or actors under it may each get a token from STS instead of a locally minted one. Required unless the PerTemplateSnapshotLocation preview gate is enabled; with the gate, an actor template's snapshotConfig.storageLocation overrides it.")
 
 	templateResyncInterval    = pflag.Duration("template-resync-interval", 20*time.Second, fmt.Sprintf("Interval between actor template resyncs. Must be at least %s.", minResyncInterval))
@@ -301,6 +304,22 @@ func main() {
 		serverboot.Fatal(ctx, "Object-store plugin is not serving", err)
 	}
 
+	var stateVolumePlugin statevolume.ControlProviderClient
+	if *stateVolumeController != "" {
+		stateVolumeConn, err := dialStateVolumeController(*stateVolumeController)
+		if err != nil {
+			serverboot.Fatal(ctx, "Failed to set up the state volume plugin client", err)
+		}
+		defer stateVolumeConn.Close()
+		readyCtx, cancelReady := context.WithTimeout(ctx, time.Minute)
+		err = pluginsocket.WaitReady(readyCtx, stateVolumeConn)
+		cancelReady()
+		if err != nil {
+			serverboot.Fatal(ctx, "State volume plugin is not serving", err)
+		}
+		stateVolumePlugin = statevolume.NewControlProviderClient(stateVolumeConn)
+	}
+
 	actorIDCAPool, err := localca.NewRefreshingPool(*actorIDCAPoolFile)
 	if err != nil {
 		serverboot.Fatal(ctx, "while loading the Actor ID certificate authority pool", err)
@@ -324,6 +343,7 @@ func main() {
 		Authn:                       authCfg,
 		Authorizer:                  authorizer,
 		ObjectStorePlugin:           objectstore.NewControlProviderClient(objectStorePluginConn),
+		StateVolumePlugin:           stateVolumePlugin,
 		SnapshotLocation:            *snapshotLocation,
 		ActorJWTIssuer:              *actorJWTIssuer,
 		ActorJWTAuthorities:         actorIDJWTAuthorityPool,
@@ -649,4 +669,22 @@ func validateActorJWTIssuer(issuer string) error {
 		return fmt.Errorf("issuer %q must not contain a fragment", issuer)
 	}
 	return nil
+}
+
+// dialStateVolumeController connects to the control state volume plugin at
+// address: a Unix socket path, or a gRPC target.
+//
+// TODO(security): a gRPC target is dialed in plaintext and unauthenticated.
+// Give it the pod-identity mTLS a CSI controller connection has.
+func dialStateVolumeController(address string) (*grpc.ClientConn, error) {
+	if strings.HasPrefix(address, "/") {
+		return pluginsocket.Dial(address, pluginsocket.ReadyWait)
+	}
+	opts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		pluginsocket.ReadyWaitOptions(pluginsocket.ReadyWait)...)
+	conn, err := grpc.NewClient(address, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("while dialing the state volume plugin at %s: %w", address, err)
+	}
+	return conn, nil
 }

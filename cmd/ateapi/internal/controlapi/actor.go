@@ -102,6 +102,11 @@ func (s *ServiceImpl) CreateActor(ctx context.Context, inActor *ateapi.Actor) (*
 				return nil, apierror.FailedPrecondition("Tag cloning does not support ActorTemplates with external volumes")
 			}
 		}
+		// TODO: Permit cloning once a tag holds a clone of its actor's state
+		// volume.
+		if template.GetSnapshotConfig().GetStateVolume() != nil {
+			return nil, apierror.FailedPrecondition("Tag cloning does not support ActorTemplates with a state volume")
+		}
 	}
 	var sourceTag *ateapi.Tag
 	if tagRef != nil {

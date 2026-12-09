@@ -21,6 +21,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/internal/localca"
@@ -80,6 +81,9 @@ type VolumePluginRegistry interface {
 // resolveSnapshotLocation.
 //
 // gates are ate-api-server's preview gates.
+//
+// stateVolumePlugin may be nil, which fails the resume or delete of an actor
+// with a state volume.
 func NewRPCService(
 	persistence store.Interface,
 	workerCache *workercache.Cache,
@@ -93,6 +97,7 @@ func NewRPCService(
 	actorIDCAPool localca.Pool,
 	snapshotLocation string,
 	gates *preview.Gates,
+	stateVolumePlugin statevolume.ControlProviderClient,
 ) (*RPCService, *ServiceImpl) {
 	impl := newServiceImpl(persistence, gates)
 	impl.clusterSnapshotLocation = snapshotLocation
@@ -109,7 +114,7 @@ func NewRPCService(
 		gates:               gates,
 		actorIDCAPool:       actorIDCAPool,
 	}
-	s.actorWorkflow = NewActorWorkflow(impl, workerCache, dialer, instruments, egressGatewayAddress, s, objectStorePlugin, gates)
+	s.actorWorkflow = NewActorWorkflow(impl, workerCache, dialer, instruments, egressGatewayAddress, s, objectStorePlugin, gates, stateVolumePlugin)
 	s.actorWorkflow.clusterSnapshotLocation = snapshotLocation
 	s.workerWorkflow = NewWorkerWorkflow(impl, dialer, gates)
 	return s, impl

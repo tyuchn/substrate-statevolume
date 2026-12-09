@@ -78,6 +78,11 @@ func (w *ActorWorkflow) TagActorSnapshot(ctx context.Context, tag *ateapi.Tag) (
 	if err != nil {
 		return nil, err
 	}
+	// TODO: clone the actor's state volume for the tag, and a tag's for each
+	// actor created from it.
+	if actor.GetStatus().GetStateVolume() != nil {
+		return nil, apierror.FailedPrecondition("Actor %s has a state volume, which a tag cannot capture yet", actorRef)
+	}
 	// Runs before the upload, so a create that cannot succeed fails fast.
 	if err := w.checkTagCreatable(leaseCtx, tagRef, actorTemplate); err != nil {
 		return nil, err

@@ -111,6 +111,11 @@ func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.Acto
 		return nil, false, err
 	}
 	actor = created
+	var withStateVolume *ateapi.Actor
+	if withStateVolume, err = w.ensureStateVolumeCreated(leaseCtx, actorRef, actor, actorTemplate); err != nil {
+		return nil, false, err
+	}
+	actor = withStateVolume
 	var worker *ateapi.Worker
 	var assigned *ateapi.Actor
 	assigned, worker, err = w.ensureWorkerAssigned(leaseCtx, actorRef, actor, actorTemplate, precondition)
@@ -817,6 +822,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 			ActorUid:              actor.GetMetadata().Uid,
 			EgressGateway:         egressGateway,
 			Resources:             actorResources,
+			StateVolume:           toAteletStateVolume(actor.GetStatus().GetStateVolume()),
 		}
 		resp, err := client.Run(ctx, req)
 		if err != nil {
@@ -872,6 +878,7 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 		ActorUid:       actor.GetMetadata().Uid,
 		EgressGateway:  egressGateway,
 		Resources:      actorResources,
+		StateVolume:    toAteletStateVolume(actor.GetStatus().GetStateVolume()),
 	}
 	resp, err := client.Restore(ctx, req)
 	if err != nil {

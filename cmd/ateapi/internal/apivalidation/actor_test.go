@@ -730,6 +730,39 @@ func TestValidateActorUpdate(t *testing.T) {
 		want:            nil,
 		wantWithPreview: map[string]field.ErrorList{"ALL": nil},
 	}, {
+		name:   "recording actor.status.state_volume",
+		oldVal: validInput(),
+		newVal: validOutput(withStatus(func(s *ateapi.ActorStatus) {
+			s.StateVolume = &ateapi.ActorStateVolume{VolumeHandle: "vol-1", VolumeContext: map[string]string{"bucket": "b"}}
+		})),
+		wantWithPreview: map[string]field.ErrorList{"StateVolumes": nil},
+	}, {
+		name:   "actor.status.state_volume without a handle",
+		oldVal: validInput(),
+		newVal: validOutput(withStatus(func(s *ateapi.ActorStatus) {
+			s.StateVolume = &ateapi.ActorStateVolume{}
+		})),
+		want:            field.ErrorList{field.Required(field.NewPath("status", "state_volume", "volume_handle"), "")},
+		wantWithPreview: map[string]field.ErrorList{"StateVolumes": {field.Required(field.NewPath("status", "state_volume", "volume_handle"), "")}},
+	}, {
+		name: "changing actor.status.state_volume",
+		oldVal: validInput(withStatus(func(s *ateapi.ActorStatus) {
+			s.StateVolume = &ateapi.ActorStateVolume{VolumeHandle: "vol-1"}
+		})),
+		newVal: validOutput(withStatus(func(s *ateapi.ActorStatus) {
+			s.StateVolume = &ateapi.ActorStateVolume{VolumeHandle: "vol-2"}
+		})),
+		want:            field.ErrorList{field.Invalid(field.NewPath("status", "state_volume"), nil, "").WithOrigin("update")},
+		wantWithPreview: map[string]field.ErrorList{"StateVolumes": {field.Invalid(field.NewPath("status", "state_volume"), nil, "").WithOrigin("update")}},
+	}, {
+		name: "unsetting actor.status.state_volume",
+		oldVal: validInput(withStatus(func(s *ateapi.ActorStatus) {
+			s.StateVolume = &ateapi.ActorStateVolume{VolumeHandle: "vol-1"}
+		})),
+		newVal:          validOutput(),
+		want:            field.ErrorList{field.Invalid(field.NewPath("status", "state_volume"), nil, "").WithOrigin("update")},
+		wantWithPreview: map[string]field.ErrorList{"StateVolumes": {field.Invalid(field.NewPath("status", "state_volume"), nil, "").WithOrigin("update")}},
+	}, {
 		name:   "duplicate external_volumes volume_name",
 		oldVal: validActor(withActorStatus()),
 		newVal: validActor(withActorStatus(func(s *ateapi.ActorStatus) {

@@ -110,6 +110,10 @@ type sandboxAssetsRecord struct {
 	// volume holds, as reported by CheckpointWorkloadResponse. A restore then
 	// needs the volume as it was at the checkpoint.
 	OnStateVolume bool `json:"onStateVolume,omitempty"`
+	// StateVolumeRestorePoint names the restore point the state volume driver
+	// recorded for the snapshot. Empty if it recorded none: a restore then
+	// uses the volume as it is.
+	StateVolumeRestorePoint string `json:"stateVolumeRestorePoint,omitempty"`
 	// BootID is the node's boot ID when atelet wrote this local copy of the
 	// snapshot. Not every file of a local copy is synced to disk, so one
 	// written before the node last rebooted may be torn and is deleted on

@@ -450,11 +450,8 @@ type GetCapabilitiesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The forms the driver can deliver a volume in on this node.
 	SupportedForms []VolumeForm `protobuf:"varint,1,rep,packed,name=supported_forms,json=supportedForms,proto3,enum=substrate.statevolume.v1.VolumeForm" json:"supported_forms,omitempty"`
-	// Whether the driver records a restore point at FlushVolume and resets a
-	// volume to one at PrepareVolume.
-	RestorePoints bool `protobuf:"varint,2,opt,name=restore_points,json=restorePoints,proto3" json:"restore_points,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetCapabilitiesResponse) Reset() {
@@ -494,13 +491,6 @@ func (x *GetCapabilitiesResponse) GetSupportedForms() []VolumeForm {
 	return nil
 }
 
-func (x *GetCapabilitiesResponse) GetRestorePoints() bool {
-	if x != nil {
-		return x.RestorePoints
-	}
-	return false
-}
-
 type PrepareVolumeRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required.
@@ -526,11 +516,16 @@ type PrepareVolumeRequest struct {
 	// Required.
 	SupportedForms []VolumeForm `protobuf:"varint,8,rep,packed,name=supported_forms,json=supportedForms,proto3,enum=substrate.statevolume.v1.VolumeForm" json:"supported_forms,omitempty"`
 	// When set, the driver resets the volume to this restore point before it
-	// returns. It returns NOT_FOUND if the volume has no such restore point,
-	// and INVALID_ARGUMENT if the driver has no restore points.
-	RestorePoint  string `protobuf:"bytes,9,opt,name=restore_point,json=restorePoint,proto3" json:"restore_point,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// returns. The caller passes a name only if FlushVolume reported that it
+	// recorded that restore point. It returns NOT_FOUND if the volume has no
+	// such restore point.
+	RestorePoint string `protobuf:"bytes,9,opt,name=restore_point,json=restorePoint,proto3" json:"restore_point,omitempty"`
+	// Discard what the volume holds before it is prepared, so the actor starts
+	// with an empty volume. The caller sets it when the actor boots from its
+	// image instead of a snapshot. Never set together with restore_point.
+	DiscardContents bool `protobuf:"varint,10,opt,name=discard_contents,json=discardContents,proto3" json:"discard_contents,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *PrepareVolumeRequest) Reset() {
@@ -626,6 +621,13 @@ func (x *PrepareVolumeRequest) GetRestorePoint() string {
 	return ""
 }
 
+func (x *PrepareVolumeRequest) GetDiscardContents() bool {
+	if x != nil {
+		return x.DiscardContents
+	}
+	return false
+}
+
 type PrepareVolumeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Attachment    *VolumeAttachment      `protobuf:"bytes,1,opt,name=attachment,proto3" json:"attachment,omitempty"`
@@ -676,9 +678,10 @@ type FlushVolumeRequest struct {
 	ActorUid     string                 `protobuf:"bytes,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
 	// The target_dir the volume was prepared with.
 	TargetDir string `protobuf:"bytes,3,opt,name=target_dir,json=targetDir,proto3" json:"target_dir,omitempty"`
-	// When set, the driver also records the flushed contents as a restore
-	// point of this name. A driver without restore points ignores it. The
-	// driver keeps the two newest restore points of a volume.
+	// The driver may also record the flushed contents as a restore point of
+	// this name. Whether it can depends on the driver and on the form the
+	// volume is prepared in. The driver keeps the two newest restore points of
+	// a volume.
 	RestorePoint  string `protobuf:"bytes,4,opt,name=restore_point,json=restorePoint,proto3" json:"restore_point,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -743,9 +746,11 @@ func (x *FlushVolumeRequest) GetRestorePoint() string {
 }
 
 type FlushVolumeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Whether the driver recorded the restore point the request named.
+	RestorePointRecorded bool `protobuf:"varint,1,opt,name=restore_point_recorded,json=restorePointRecorded,proto3" json:"restore_point_recorded,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *FlushVolumeResponse) Reset() {
@@ -776,6 +781,13 @@ func (x *FlushVolumeResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use FlushVolumeResponse.ProtoReflect.Descriptor instead.
 func (*FlushVolumeResponse) Descriptor() ([]byte, []int) {
 	return file_api_statevolume_v1_statevolume_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *FlushVolumeResponse) GetRestorePointRecorded() bool {
+	if x != nil {
+		return x.RestorePointRecorded
+	}
+	return false
 }
 
 type ReleaseVolumeRequest struct {
@@ -996,10 +1008,9 @@ const file_api_statevolume_v1_statevolume_proto_rawDesc = "" +
 	"\x13DeleteVolumeRequest\x12#\n" +
 	"\rvolume_handle\x18\x01 \x01(\tR\fvolumeHandle\"\x16\n" +
 	"\x14DeleteVolumeResponse\"\x18\n" +
-	"\x16GetCapabilitiesRequest\"\x8f\x01\n" +
+	"\x16GetCapabilitiesRequest\"h\n" +
 	"\x17GetCapabilitiesResponse\x12M\n" +
-	"\x0fsupported_forms\x18\x01 \x03(\x0e2$.substrate.statevolume.v1.VolumeFormR\x0esupportedForms\x12%\n" +
-	"\x0erestore_points\x18\x02 \x01(\bR\rrestorePoints\"\xfd\x03\n" +
+	"\x0fsupported_forms\x18\x01 \x03(\x0e2$.substrate.statevolume.v1.VolumeFormR\x0esupportedForms\"\xa8\x04\n" +
 	"\x14PrepareVolumeRequest\x12#\n" +
 	"\rvolume_handle\x18\x01 \x01(\tR\fvolumeHandle\x12\x1b\n" +
 	"\tactor_uid\x18\x02 \x01(\tR\bactorUid\x12 \n" +
@@ -1010,7 +1021,9 @@ const file_api_statevolume_v1_statevolume_proto_rawDesc = "" +
 	"\x0eforce_takeover\x18\x06 \x01(\bR\rforceTakeover\x12h\n" +
 	"\x0evolume_context\x18\a \x03(\v2A.substrate.statevolume.v1.PrepareVolumeRequest.VolumeContextEntryR\rvolumeContext\x12M\n" +
 	"\x0fsupported_forms\x18\b \x03(\x0e2$.substrate.statevolume.v1.VolumeFormR\x0esupportedForms\x12#\n" +
-	"\rrestore_point\x18\t \x01(\tR\frestorePoint\x1a@\n" +
+	"\rrestore_point\x18\t \x01(\tR\frestorePoint\x12)\n" +
+	"\x10discard_contents\x18\n" +
+	" \x01(\bR\x0fdiscardContents\x1a@\n" +
 	"\x12VolumeContextEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"c\n" +
@@ -1023,8 +1036,9 @@ const file_api_statevolume_v1_statevolume_proto_rawDesc = "" +
 	"\tactor_uid\x18\x02 \x01(\tR\bactorUid\x12\x1d\n" +
 	"\n" +
 	"target_dir\x18\x03 \x01(\tR\ttargetDir\x12#\n" +
-	"\rrestore_point\x18\x04 \x01(\tR\frestorePoint\"\x15\n" +
-	"\x13FlushVolumeResponse\"w\n" +
+	"\rrestore_point\x18\x04 \x01(\tR\frestorePoint\"K\n" +
+	"\x13FlushVolumeResponse\x124\n" +
+	"\x16restore_point_recorded\x18\x01 \x01(\bR\x14restorePointRecorded\"w\n" +
 	"\x14ReleaseVolumeRequest\x12#\n" +
 	"\rvolume_handle\x18\x01 \x01(\tR\fvolumeHandle\x12\x1b\n" +
 	"\tactor_uid\x18\x02 \x01(\tR\bactorUid\x12\x1d\n" +

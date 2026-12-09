@@ -942,7 +942,8 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups); err != nil {
 		return nil, err
 	}
-	stateVolume, err := s.prepareStateVolume(ctx, actor, req.GetStateVolume(), sandboxRec.SandboxClass, "")
+	// A new workload starts from its image, so its volume starts empty.
+	stateVolume, err := s.prepareStateVolume(ctx, actor, req.GetStateVolume(), sandboxRec.SandboxClass, stateVolumeContents{discard: true})
 	if err != nil {
 		return nil, err
 	}
@@ -1193,7 +1194,8 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	// The snapshot leaves out what the state volume holds, so the volume is
 	// made durable before the snapshot commits. A retried Checkpoint flushes
 	// again.
-	if err := s.flushStateVolume(opCtx, actorUID, req.GetSnapshot().GetSnapshotUuid()); err != nil {
+	sandboxRec.StateVolumeRestorePoint, err = s.flushStateVolume(opCtx, actorUID, req.GetSnapshot().GetSnapshotUuid())
+	if err != nil {
 		dPersist = time.Since(tPersist)
 		return nil, err
 	}
@@ -1913,15 +1915,16 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	tMount := time.Now()
 	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups)
 	// A snapshot taken with the state volume restores onto the volume as it
-	// was at that checkpoint. One with archives replaces what the volume
-	// holds, so the volume is prepared as it is.
+	// was at that checkpoint, if the driver recorded a restore point then.
+	// One with archives replaces what the volume holds, so the volume is
+	// prepared as it is.
 	var stateVolume *ateworkerpb.StateVolume
 	if mountErr == nil {
-		restorePoint := ""
+		var contents stateVolumeContents
 		if sandboxRec.OnStateVolume {
-			restorePoint = s.stateVolumeRestorePoint(req.GetSnapshot().GetSnapshotUuid())
+			contents.restorePoint = sandboxRec.StateVolumeRestorePoint
 		}
-		stateVolume, mountErr = s.prepareStateVolume(ctx, actor, req.GetStateVolume(), runtimeRec.SandboxClass, restorePoint)
+		stateVolume, mountErr = s.prepareStateVolume(ctx, actor, req.GetStateVolume(), runtimeRec.SandboxClass, contents)
 	}
 	dMount = time.Since(tMount)
 	if mountErr != nil {

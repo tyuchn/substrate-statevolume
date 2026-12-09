@@ -17,8 +17,10 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -39,6 +41,15 @@ func imageVolume(path string) *ateworkerpb.StateVolume {
 		Path:         path,
 		Fstype:       "ext4",
 		MountOptions: []string{"dax", "noatime"},
+	}
+}
+
+func vhostVolume(path string) *ateworkerpb.StateVolume {
+	return &ateworkerpb.StateVolume{
+		Form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK,
+		Path:         path,
+		Fstype:       "btrfs",
+		MountOptions: []string{"subvol=live"},
 	}
 }
 
@@ -77,6 +88,19 @@ func TestResolveActorStorage(t *testing.T) {
 				path:         "/var/lib/ate/state-volumes/a/data.img",
 				fstype:       "ext4",
 				mountOptions: []string{"dax", "noatime"},
+			},
+		},
+	}, {
+		name:   "a vhost-user-blk socket holds the durable-dir volumes, in the guest",
+		volume: vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"),
+		want: actorStorage{
+			upperDir:        "/var/lib/ate/actors/a/rootfs-upper",
+			durableOnVolume: true,
+			guest: &guestVolume{
+				form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK,
+				path:         "/var/lib/ate/state-volumes/a/vhost.sock",
+				fstype:       "btrfs",
+				mountOptions: []string{"subvol=live"},
 			},
 		},
 	}, {
@@ -328,49 +352,71 @@ func TestRestoresFromVolume(t *testing.T) {
 	}
 }
 
-// The guest mounts an image at a fixed path and creates one directory per
+// The guest mounts the volume at a fixed path and creates one directory per
 // durable-dir volume on it, where the container specs then bind from.
 func TestGuestStateVolume(t *testing.T) {
 	dirs := &ateworkerpb.ActorDirs{RootDir: "/var/lib/ate/actors/a", DurableDirVolumeMountsDir: "/var/lib/ate/actors/a/durable-dir"}
-	st, err := resolveActorStorage(dirs, imageVolume("/var/lib/ate/state-volumes/a/data.img"))
-	if err != nil {
-		t.Fatal(err)
+	wantDirs := []kata.GuestDir{
+		{Path: "durable-dir", Mode: 0o755},
+		{Path: "durable-dir/cache", Mode: 0o777},
+		{Path: "durable-dir/data", Mode: 0o777},
 	}
-	want := &kata.GuestStateVolume{
-		Device:  "/dev/pmem1",
-		Pmem:    true,
-		Fstype:  "ext4",
-		Options: []string{"dax", "noatime"},
-		Dirs: []kata.GuestDir{
-			{Path: "durable-dir", Mode: 0o755},
-			{Path: "durable-dir/cache", Mode: 0o777},
-			{Path: "durable-dir/data", Mode: 0o777},
-		},
-	}
-	if diff := cmp.Diff(want, st.guestStateVolume([]string{"cache", "data"})); diff != "" {
-		t.Errorf("guestStateVolume (-want +got):\n%s", diff)
-	}
-	if got, want := st.guestDurableDir(), "/run/kata-containers/sandbox/state-volume/durable-dir"; got != want {
-		t.Errorf("guestDurableDir = %q, want %q", got, want)
+	tests := []struct {
+		name   string
+		volume *ateworkerpb.StateVolume
+		want   *kata.GuestStateVolume
+		// wantVM holds the devices the volume adds to the VM, and wantJSON
+		// is how cloud-hypervisor reads them.
+		wantVM   ch.VmConfig
+		wantJSON string
+	}{{
+		name:     "image",
+		volume:   imageVolume("/var/lib/ate/state-volumes/a/data.img"),
+		want:     &kata.GuestStateVolume{Device: "/dev/pmem1", Pmem: true, Fstype: "ext4", Options: []string{"dax", "noatime"}, Dirs: wantDirs},
+		wantVM:   ch.VmConfig{Pmem: []ch.PmemConfig{{ID: stateVolumeDeviceID, File: "/var/lib/ate/state-volumes/a/data.img"}}},
+		wantJSON: `"pmem":[{"id":"state-volume","file":"/var/lib/ate/state-volumes/a/data.img"}]`,
+	}, {
+		name:     "vhost-user-blk",
+		volume:   vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"),
+		want:     &kata.GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"subvol=live"}, Dirs: wantDirs},
+		wantVM:   ch.VmConfig{Disks: []ch.DiskConfig{{ID: stateVolumeDeviceID, VhostUser: true, VhostSocket: "/var/lib/ate/state-volumes/a/vhost.sock", NumQueues: 1, QueueSize: 128}}},
+		wantJSON: `"disks":[{"id":"state-volume","vhost_user":true,"vhost_socket":"/var/lib/ate/state-volumes/a/vhost.sock","num_queues":1,"queue_size":128}]`,
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := resolveActorStorage(dirs, tc.volume)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, st.guestStateVolume([]string{"cache", "data"})); diff != "" {
+				t.Errorf("guestStateVolume (-want +got):\n%s", diff)
+			}
+			if got, want := st.guestDurableDir(), "/run/kata-containers/sandbox/state-volume/durable-dir"; got != want {
+				t.Errorf("guestDurableDir = %q, want %q", got, want)
+			}
+			var cfg ch.VmConfig
+			st.guest.addDevice(&cfg)
+			if diff := cmp.Diff(tc.wantVM, cfg); diff != "" {
+				t.Errorf("VM devices (-want +got):\n%s", diff)
+			}
+			if b, err := json.Marshal(cfg); err != nil || !strings.Contains(string(b), tc.wantJSON) {
+				t.Errorf("VmConfig JSON = %s, %v; want it to contain %s", b, err, tc.wantJSON)
+			}
+		})
 	}
 
-	var cfg ch.VmConfig
-	st.guest.addDevice(&cfg)
-	wantPmem := []ch.PmemConfig{{ID: stateVolumeDeviceID, File: "/var/lib/ate/state-volumes/a/data.img"}}
-	if diff := cmp.Diff(wantPmem, cfg.Pmem); diff != "" {
-		t.Errorf("VM pmem devices (-want +got):\n%s", diff)
-	}
-
-	hostDir, err := resolveActorStorage(dirs, hostDirVolume("/var/lib/ate/state-volumes/a/mnt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v := hostDir.guestStateVolume([]string{"data"}); v != nil {
-		t.Errorf("guestStateVolume for a host directory = %+v, want none", v)
-	}
-	if got := hostDir.guestDurableDir(); got != "" {
-		t.Errorf("guestDurableDir for a host directory = %q, want the share", got)
-	}
+	t.Run("host directory", func(t *testing.T) {
+		st, err := resolveActorStorage(dirs, hostDirVolume("/var/lib/ate/state-volumes/a/mnt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v := st.guestStateVolume([]string{"data"}); v != nil {
+			t.Errorf("guestStateVolume = %+v, want none", v)
+		}
+		if got := st.guestDurableDir(); got != "" {
+			t.Errorf("guestDurableDir = %q, want the share", got)
+		}
+	})
 }
 
 // A failed restore must not delete rootfs changes the state volume holds: the

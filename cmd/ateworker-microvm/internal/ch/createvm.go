@@ -27,6 +27,7 @@ type VmConfig struct {
 	Memory   MemoryConfig    `json:"memory"`
 	Payload  PayloadConfig   `json:"payload"`
 	Pmem     []PmemConfig    `json:"pmem,omitempty"`
+	Disks    []DiskConfig    `json:"disks,omitempty"`
 	Fs       []FsConfig      `json:"fs,omitempty"`
 	Balloon  *BalloonConfig  `json:"balloon,omitempty"`
 	Rng      *RngConfig      `json:"rng,omitempty"`
@@ -86,6 +87,17 @@ type PmemConfig struct {
 	// If true, maps File with MAP_PRIVATE so guest writes land in a private
 	// in-memory copy.
 	DiscardWrites bool `json:"discard_writes,omitempty"`
+}
+
+// DiskConfig is a virtio-blk device served by a vhost-user backend at
+// VhostSocket. The backend maps guest memory, so MemoryConfig.Shared must be
+// set.
+type DiskConfig struct {
+	ID          string `json:"id,omitempty"`
+	VhostUser   bool   `json:"vhost_user"`
+	VhostSocket string `json:"vhost_socket"`
+	NumQueues   int32  `json:"num_queues,omitempty"`
+	QueueSize   int32  `json:"queue_size,omitempty"`
 }
 
 // RngConfig sets the entropy source (kata uses /dev/urandom).

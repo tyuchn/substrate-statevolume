@@ -124,8 +124,13 @@ func newStateVolumeActor(t *testing.T, restorePoints bool) *stateVolumeActor {
 	advertiseRuntime(t, a.s, a.rec)
 	a.s.stateVolumes = &stateVolumeNode{
 		client: a.plugin,
-		forms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV},
-		jwts:   testWorkerActorJWTs(),
+		forms: []statevolume.VolumeForm{
+			statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK,
+			statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
+			statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
+			statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV,
+		},
+		jwts: testWorkerActorJWTs(),
 	}
 	store := &trackerStore{s: a.s}
 	a.s.snapshots = snapshottracker.New(t.Context(), store, clock.RealClock{}, snapshottracker.WithRelease(store.ReleaseStateVolume))
@@ -174,7 +179,7 @@ func TestRunPreparesStateVolume(t *testing.T) {
 		ActorJwt:        "test-actor-jwt",
 		TargetDir:       ateletpath.StateVolumeTargetDir(pluginActorUID),
 		VolumeContext:   map[string]string{"bucket": "b"},
-		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE},
+		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK},
 		DiscardContents: true,
 	}
 	if !proto.Equal(got, want) {

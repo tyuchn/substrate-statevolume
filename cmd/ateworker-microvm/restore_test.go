@@ -326,34 +326,58 @@ func TestRewriteSnapshotPaths(t *testing.T) {
 // A guest that mounts its state volume resumes with the volume's device
 // attached, so the snapshot's device must point at the actor's volume, and a
 // snapshot and an actor that disagree about the device cannot be paired.
-func TestRewriteSnapshotPaths_StateVolumeImage(t *testing.T) {
+func TestRewriteSnapshotPaths_StateVolumeDevice(t *testing.T) {
 	const (
 		id     = "actor-uid"
 		kernel = "/var/lib/ate/actors/actor-uid/sandbox-assets/kata-kernel"
 		image  = "/var/lib/ate/actors/actor-uid/sandbox-assets/kata-image"
 	)
-	volume := &guestVolume{form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE, path: "/var/lib/ate/state-volumes/actor-uid/data.img"}
+	imageVol := &guestVolume{form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE, path: "/var/lib/ate/state-volumes/actor-uid/data.img"}
+	vhostVol := &guestVolume{form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK, path: "/var/lib/ate/state-volumes/actor-uid/vhost.sock"}
+	// The devices a snapshot was taken with, as another actor had them.
+	withImage := func(cfg map[string]any) {
+		cfg["pmem"] = append(cfg["pmem"].([]any), map[string]any{"id": stateVolumeDeviceID, "file": "/var/lib/ate/state-volumes/other/data.img"})
+	}
+	withDisk := func(cfg map[string]any) {
+		cfg["disks"] = []any{map[string]any{"id": stateVolumeDeviceID, "vhost_user": true, "vhost_socket": "/var/lib/ate/state-volumes/other/vhost.sock"}}
+	}
 	tests := []struct {
-		name string
-		// snapshotImage is the state volume image the snapshot was taken
-		// with, or empty for a snapshot taken without one.
-		snapshotImage string
-		volume        *guestVolume
-		wantCode      codes.Code
+		name     string
+		snapshot func(cfg map[string]any)
+		volume   *guestVolume
+		wantCode codes.Code
+		// wantErr is set for an error that has no code.
+		wantErr bool
 	}{
-		{name: "the device is repointed at the actor's image", snapshotImage: "/var/lib/ate/state-volumes/other/data.img", volume: volume},
-		{name: "a snapshot with the device needs the image", snapshotImage: "/var/lib/ate/state-volumes/other/data.img", wantCode: codes.FailedPrecondition},
-		{name: "an actor with the image needs a snapshot with the device", volume: volume, wantCode: codes.FailedPrecondition},
+		{name: "an image is repointed at the actor's", snapshot: withImage, volume: imageVol},
+		{name: "a disk is repointed at the actor's socket", snapshot: withDisk, volume: vhostVol},
+		{name: "a snapshot with an image needs an actor with one", snapshot: withImage, wantCode: codes.FailedPrecondition},
+		{name: "a snapshot with a disk needs an actor with one", snapshot: withDisk, wantCode: codes.FailedPrecondition},
+		{name: "an actor with an image needs a snapshot with one", volume: imageVol, wantCode: codes.FailedPrecondition},
+		{name: "an actor with a disk needs a snapshot with one", volume: vhostVol, wantCode: codes.FailedPrecondition},
+		{name: "a snapshot with an image does not fit an actor with a disk", snapshot: withImage, volume: vhostVol, wantCode: codes.FailedPrecondition},
+		{name: "a snapshot with a disk does not fit an actor with an image", snapshot: withDisk, volume: imageVol, wantCode: codes.FailedPrecondition},
+		{
+			name: "a disk this worker did not attach is an error",
+			snapshot: func(cfg map[string]any) {
+				cfg["disks"] = []any{map[string]any{"id": "other", "path": "/dev/sda"}}
+			},
+			wantErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := writeSnapshotConfig(t, []map[string]any{{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"}})
-			if tc.snapshotImage != "" {
-				mutateSnapshotConfig(t, dir, func(cfg map[string]any) {
-					cfg["pmem"] = append(cfg["pmem"].([]any), map[string]any{"id": stateVolumeDeviceID, "file": tc.snapshotImage})
-				})
+			if tc.snapshot != nil {
+				mutateSnapshotConfig(t, dir, tc.snapshot)
 			}
 			err := rewriteSnapshotPaths(dir, id, kernel, image, tc.volume)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("rewriteSnapshotPaths succeeded, want an error")
+				}
+				return
+			}
 			if apierror.Code(err) != tc.wantCode {
 				t.Fatalf("rewriteSnapshotPaths = %v, want code %v", err, tc.wantCode)
 			}
@@ -369,17 +393,29 @@ func TestRewriteSnapshotPaths_StateVolumeImage(t *testing.T) {
 					ID   string `json:"id"`
 					File string `json:"file"`
 				} `json:"pmem"`
+				Disks []struct {
+					ID          string `json:"id"`
+					VhostSocket string `json:"vhost_socket"`
+				} `json:"disks"`
 			}
 			if err := json.Unmarshal(b, &cfg); err != nil {
 				t.Fatal(err)
 			}
 			got := map[string]string{}
 			for _, pm := range cfg.Pmem {
-				got[pm.ID] = pm.File
+				got["pmem "+pm.ID] = pm.File
 			}
-			want := map[string]string{guestImagePmemID: image, stateVolumeDeviceID: volume.path}
+			for _, d := range cfg.Disks {
+				got["disk "+d.ID] = d.VhostSocket
+			}
+			want := map[string]string{"pmem " + guestImagePmemID: image}
+			if tc.volume == imageVol {
+				want["pmem "+stateVolumeDeviceID] = imageVol.path
+			} else {
+				want["disk "+stateVolumeDeviceID] = vhostVol.path
+			}
 			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("pmem files (-want +got):\n%s", diff)
+				t.Errorf("device backing paths (-want +got):\n%s", diff)
 			}
 		})
 	}

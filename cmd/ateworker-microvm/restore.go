@@ -761,9 +761,37 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, volume *guestVo
 	}
 	// The guest holds its state volume mounted, so the restored VM must have
 	// the device the snapshot was taken with, backed by the actor's volume.
-	volumeImage := ""
-	if volume != nil && volume.form == ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE {
-		volumeImage = volume.path
+	volumeImage, volumeSocket := "", ""
+	if volume != nil {
+		switch volume.form {
+		case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
+			volumeImage = volume.path
+		case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK:
+			volumeSocket = volume.path
+		}
+	}
+	// A VM has no disk but a vhost-user-blk state volume.
+	disks, _ := cfg["disks"].([]any)
+	stateDisk := false
+	for _, d := range disks {
+		dm, ok := d.(map[string]any)
+		if !ok {
+			return fmt.Errorf("snapshot config %q has a malformed disk", cfgPath)
+		}
+		if diskID, _ := dm["id"].(string); diskID != stateVolumeDeviceID {
+			return fmt.Errorf("snapshot config %q has disk with unknown id %q", cfgPath, diskID)
+		}
+		if volumeSocket == "" {
+			return apierror.FailedPrecondition("the snapshot was taken with a vhost-user-blk state volume, and the actor has none")
+		}
+		stateDisk = true
+		if got, _ := dm["vhost_socket"].(string); got != volumeSocket {
+			dm["vhost_socket"] = volumeSocket
+			changed = true
+		}
+	}
+	if volumeSocket != "" && !stateDisk {
+		return apierror.FailedPrecondition("the actor has a vhost-user-blk state volume, and the snapshot was taken without one")
 	}
 	pmems, _ := cfg["pmem"].([]any)
 	guestImage, stateVolume := false, false

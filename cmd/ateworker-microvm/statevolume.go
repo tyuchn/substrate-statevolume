@@ -28,9 +28,10 @@ package main
 //
 // A volume reaches the worker in one of two ways. As a host directory, the
 // guest sees it through the share like the actor's own directories. As an
-// image file, the worker attaches it to the guest as a device and the guest
-// mounts it at kata.GuestStateVolumeDir. The host never mounts that
-// filesystem, so the worker cannot archive it, extract into it or empty it.
+// image file or a vhost-user-blk socket, the worker attaches it to the guest
+// as a device and the guest mounts it at kata.GuestStateVolumeDir. The host
+// never mounts that filesystem, so the worker cannot archive it, extract into
+// it or empty it.
 
 import (
 	"context"
@@ -86,7 +87,7 @@ type actorStorage struct {
 // guestVolume is a state volume the worker attaches to the guest as a device.
 type guestVolume struct {
 	form ateworkerpb.StateVolumeForm
-	// path is the image file on the host.
+	// path is the image file or the vhost-user-blk socket on the host.
 	path         string
 	fstype       string
 	mountOptions []string
@@ -114,7 +115,7 @@ func resolveActorStorage(actorDirs *ateworkerpb.ActorDirs, volume *ateworkerpb.S
 			upperOnVolume:   true,
 			durableOnVolume: true,
 		}, nil
-	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
+	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE, ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK:
 		if volume.GetFstype() == "" {
 			return actorStorage{}, apierror.InvalidArgument("state volume form %v needs a filesystem type", volume.GetForm())
 		}
@@ -169,9 +170,13 @@ func (st actorStorage) guestStateVolume(volumes []string) *kata.GuestStateVolume
 		Options: st.guest.mountOptions,
 		Dirs:    []kata.GuestDir{{Path: volumeDurableDir, Mode: 0o755}},
 	}
-	if st.guest.form == ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE {
+	switch st.guest.form {
+	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
 		// The guest image is the VM's first pmem device, /dev/pmem0.
 		v.Device, v.Pmem = "/dev/pmem1", true
+	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK:
+		// The VM's only virtio-blk disk.
+		v.Device = "/dev/vda"
 	}
 	for _, vol := range volumes {
 		// 0777 as atelet creates one on the host.
@@ -182,8 +187,12 @@ func (st actorStorage) guestStateVolume(volumes []string) *kata.GuestStateVolume
 
 // addDevice adds the device that carries the volume to a VM's config.
 func (v *guestVolume) addDevice(cfg *ch.VmConfig) {
-	if v.form == ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE {
+	switch v.form {
+	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
 		cfg.Pmem = append(cfg.Pmem, ch.PmemConfig{ID: stateVolumeDeviceID, File: v.path})
+	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK:
+		// One queue of cloud-hypervisor's default size.
+		cfg.Disks = append(cfg.Disks, ch.DiskConfig{ID: stateVolumeDeviceID, VhostUser: true, VhostSocket: v.path, NumQueues: 1, QueueSize: 128})
 	}
 }
 

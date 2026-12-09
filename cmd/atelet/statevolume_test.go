@@ -52,6 +52,9 @@ type fakeStateVolumePlugin struct {
 	releases []*statevolume.ReleaseVolumeRequest
 	// attachment, if set, replaces the host directory PrepareVolume returns.
 	attachment *statevolume.VolumeAttachment
+	// restorePoints is whether FlushVolume records the restore point it is
+	// asked for.
+	restorePoints bool
 	// flushErr, if set, fails every FlushVolume.
 	flushErr error
 	// releaseErr, if set, fails every ReleaseVolume.
@@ -75,7 +78,7 @@ func (f *fakeStateVolumePlugin) FlushVolume(_ context.Context, req *statevolume.
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "Flush")
 	f.flushes = append(f.flushes, req)
-	return &statevolume.FlushVolumeResponse{}, f.flushErr
+	return &statevolume.FlushVolumeResponse{RestorePointRecorded: f.restorePoints}, f.flushErr
 }
 
 func (f *fakeStateVolumePlugin) ReleaseVolume(_ context.Context, req *statevolume.ReleaseVolumeRequest, _ ...grpc.CallOption) (*statevolume.ReleaseVolumeResponse, error) {
@@ -116,10 +119,14 @@ func testStateVolume() *ateletpb.StateVolume {
 // newStateVolumeActor is runStateVolumeActor before the actor runs.
 func newStateVolumeActor(t *testing.T, restorePoints bool) *stateVolumeActor {
 	t.Helper()
-	a := &stateVolumeActor{pluginActor: newPluginActor(t), plugin: &fakeStateVolumePlugin{}}
+	a := &stateVolumeActor{pluginActor: newPluginActor(t), plugin: &fakeStateVolumePlugin{restorePoints: restorePoints}}
 	a.rec.SandboxClass = "microvm"
 	advertiseRuntime(t, a.s, a.rec)
-	a.s.stateVolumes = &stateVolumeNode{client: a.plugin, restorePoints: restorePoints, jwts: testWorkerActorJWTs()}
+	a.s.stateVolumes = &stateVolumeNode{
+		client: a.plugin,
+		forms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV},
+		jwts:   testWorkerActorJWTs(),
+	}
 	store := &trackerStore{s: a.s}
 	a.s.snapshots = snapshottracker.New(t.Context(), store, clock.RealClock{}, snapshottracker.WithRelease(store.ReleaseStateVolume))
 	return a
@@ -154,19 +161,21 @@ func (a *stateVolumeActor) restoreRequest(t *testing.T, name string, generation 
 
 var wantWorkerVolume = &ateworkerpb.StateVolume{Form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR, Path: testVolumePath}
 
-// Run has the driver prepare the volume as it is, for the forms the actor's
-// sandbox class accepts, and hands the worker what the driver returned.
+// Run has the driver prepare the volume empty, in a form that the actor's
+// sandbox class accepts and the driver has, and hands the worker what the
+// driver returned.
 func TestRunPreparesStateVolume(t *testing.T) {
 	a := runStateVolumeActor(t, true)
 
 	got := a.plugin.lastPrepare(t)
 	want := &statevolume.PrepareVolumeRequest{
-		VolumeHandle:   testVolumeHandle,
-		ActorUid:       pluginActorUID,
-		ActorJwt:       "test-actor-jwt",
-		TargetDir:      ateletpath.StateVolumeTargetDir(pluginActorUID),
-		VolumeContext:  map[string]string{"bucket": "b"},
-		SupportedForms: []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+		VolumeHandle:    testVolumeHandle,
+		ActorUid:        pluginActorUID,
+		ActorJwt:        "test-actor-jwt",
+		TargetDir:       ateletpath.StateVolumeTargetDir(pluginActorUID),
+		VolumeContext:   map[string]string{"bucket": "b"},
+		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+		DiscardContents: true,
 	}
 	if !proto.Equal(got, want) {
 		t.Errorf("PrepareVolume request = %v, want %v", got, want)
@@ -198,9 +207,15 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 		},
 		want: codes.FailedPrecondition,
 	}, {
+		name: "the driver has none of the forms the sandbox class accepts",
+		mutate: func(a *stateVolumeActor) {
+			a.s.stateVolumes.forms = []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV}
+		},
+		want: codes.FailedPrecondition,
+	}, {
 		name: "the driver returns a form atelet did not offer",
 		mutate: func(a *stateVolumeActor) {
-			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, Path: testVolumePath}
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV, Path: testVolumePath}
 		},
 		want: codes.Internal,
 	}, {
@@ -227,16 +242,16 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 }
 
 // A checkpoint tells the worker about the volume, then flushes it under the
-// snapshot's name before the snapshot commits, and records in the manifest
-// that the snapshot needs the volume.
+// snapshot's name before the snapshot commits. The manifest records that the
+// snapshot needs the volume, and the restore point if the driver recorded one.
 func TestCheckpointFlushesStateVolume(t *testing.T) {
 	tests := []struct {
 		name             string
 		restorePoints    bool
 		wantRestorePoint string
 	}{
-		{name: "a driver with restore points records one", restorePoints: true, wantRestorePoint: "pause-snap-1"},
-		{name: "a driver without restore points only flushes"},
+		{name: "a driver that records the restore point", restorePoints: true, wantRestorePoint: "pause-snap-1"},
+		{name: "a driver that only flushes"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,7 +271,7 @@ func TestCheckpointFlushesStateVolume(t *testing.T) {
 				VolumeHandle: testVolumeHandle,
 				ActorUid:     pluginActorUID,
 				TargetDir:    ateletpath.StateVolumeTargetDir(pluginActorUID),
-				RestorePoint: tc.wantRestorePoint,
+				RestorePoint: "pause-snap-1",
 			}
 			if len(a.plugin.flushes) != 1 || !proto.Equal(a.plugin.flushes[0], want) {
 				t.Errorf("FlushVolume requests = %v, want one %v", a.plugin.flushes, want)
@@ -267,6 +282,9 @@ func TestCheckpointFlushesStateVolume(t *testing.T) {
 			}
 			if !rec.OnStateVolume {
 				t.Errorf("manifest does not record that the snapshot was taken with the state volume")
+			}
+			if rec.StateVolumeRestorePoint != tc.wantRestorePoint {
+				t.Errorf("manifest restore point = %q, want %q", rec.StateVolumeRestorePoint, tc.wantRestorePoint)
 			}
 			// The actor stays on this node with its local snapshot, so its
 			// volume stays prepared.
@@ -291,15 +309,16 @@ func TestCheckpointFailsWhenFlushFails(t *testing.T) {
 }
 
 // A restore of a snapshot taken with the volume has the driver reset the
-// volume to that snapshot's restore point.
+// volume to the restore point it recorded for that snapshot, and keeps what
+// the volume holds.
 func TestRestorePreparesStateVolumeAtRestorePoint(t *testing.T) {
 	tests := []struct {
 		name             string
 		restorePoints    bool
 		wantRestorePoint string
 	}{
-		{name: "a driver with restore points resets the volume", restorePoints: true, wantRestorePoint: "pause-snap-1"},
-		{name: "a driver without restore points prepares it as it is"},
+		{name: "a recorded restore point resets the volume", restorePoints: true, wantRestorePoint: "pause-snap-1"},
+		{name: "without one the volume is prepared as it is"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,8 +329,12 @@ func TestRestorePreparesStateVolumeAtRestorePoint(t *testing.T) {
 			if _, err := a.s.Restore(t.Context(), a.restoreRequest(t, "pause-snap-1", 1)); err != nil {
 				t.Fatalf("Restore: %v", err)
 			}
-			if got := a.plugin.lastPrepare(t).GetRestorePoint(); got != tc.wantRestorePoint {
+			prepare := a.plugin.lastPrepare(t)
+			if got := prepare.GetRestorePoint(); got != tc.wantRestorePoint {
 				t.Errorf("PrepareVolume restore point = %q, want %q", got, tc.wantRestorePoint)
+			}
+			if prepare.GetDiscardContents() {
+				t.Errorf("PrepareVolume for a restore discards the volume's contents")
 			}
 			if got := a.worker.stateVolume("RestoreWorkload"); !proto.Equal(got, wantWorkerVolume) {
 				t.Errorf("RestoreWorkload state volume = %v, want %v", got, wantWorkerVolume)

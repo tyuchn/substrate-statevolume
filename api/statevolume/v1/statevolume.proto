@@ -113,10 +113,6 @@ message GetCapabilitiesRequest {}
 message GetCapabilitiesResponse {
   // The forms the driver can deliver a volume in on this node.
   repeated VolumeForm supported_forms = 1;
-
-  // Whether the driver records a restore point at FlushVolume and resets a
-  // volume to one at PrepareVolume.
-  bool restore_points = 2;
 }
 
 message PrepareVolumeRequest {
@@ -151,9 +147,15 @@ message PrepareVolumeRequest {
   repeated VolumeForm supported_forms = 8;
 
   // When set, the driver resets the volume to this restore point before it
-  // returns. It returns NOT_FOUND if the volume has no such restore point,
-  // and INVALID_ARGUMENT if the driver has no restore points.
+  // returns. The caller passes a name only if FlushVolume reported that it
+  // recorded that restore point. It returns NOT_FOUND if the volume has no
+  // such restore point.
   string restore_point = 9;
+
+  // Discard what the volume holds before it is prepared, so the actor starts
+  // with an empty volume. The caller sets it when the actor boots from its
+  // image instead of a snapshot. Never set together with restore_point.
+  bool discard_contents = 10;
 }
 
 message PrepareVolumeResponse {
@@ -167,13 +169,17 @@ message FlushVolumeRequest {
   // The target_dir the volume was prepared with.
   string target_dir = 3;
 
-  // When set, the driver also records the flushed contents as a restore
-  // point of this name. A driver without restore points ignores it. The
-  // driver keeps the two newest restore points of a volume.
+  // The driver may also record the flushed contents as a restore point of
+  // this name. Whether it can depends on the driver and on the form the
+  // volume is prepared in. The driver keeps the two newest restore points of
+  // a volume.
   string restore_point = 4;
 }
 
-message FlushVolumeResponse {}
+message FlushVolumeResponse {
+  // Whether the driver recorded the restore point the request named.
+  bool restore_point_recorded = 1;
+}
 
 message ReleaseVolumeRequest {
   string volume_handle = 1;

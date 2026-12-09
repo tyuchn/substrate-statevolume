@@ -68,10 +68,9 @@ var workerStateVolumeForms = map[statevolume.VolumeForm]ateworkerpb.StateVolumeF
 // stateVolumeNode is the node plugin atelet prepares state volumes through.
 type stateVolumeNode struct {
 	client statevolume.NodeProviderClient
-	// restorePoints is whether the driver records a restore point at
-	// FlushVolume and resets a volume to one at PrepareVolume.
-	restorePoints bool
-	jwts          *workerActorJWTs
+	// forms are the forms the driver can deliver a volume in on this node.
+	forms []statevolume.VolumeForm
+	jwts  *workerActorJWTs
 }
 
 // newStateVolumeNode asks the plugin behind client for its capabilities.
@@ -82,7 +81,7 @@ func newStateVolumeNode(ctx context.Context, client statevolume.NodeProviderClie
 	}
 	jwts := newWorkerActorJWTs(workers)
 	jwts.audience = stateVolumeAudience
-	return &stateVolumeNode{client: client, restorePoints: caps.GetRestorePoints(), jwts: jwts}, nil
+	return &stateVolumeNode{client: client, forms: caps.GetSupportedForms(), jwts: jwts}, nil
 }
 
 // stateVolumeRecord is the state volume atelet prepared for an actor on this
@@ -147,20 +146,40 @@ func readStateVolumeRecord(actorUID string) (*stateVolumeRecord, error) {
 	return rec, nil
 }
 
+// stateVolumeContents says what PrepareVolume leaves an actor's state volume
+// holding. The zero value keeps what the volume holds.
+type stateVolumeContents struct {
+	// restorePoint, when set, has the driver reset the volume to that
+	// restore point.
+	restorePoint string
+	// discard has the driver empty the volume.
+	discard bool
+}
+
 // prepareStateVolume has the driver make the actor's state volume usable on
-// this node, and returns it as the worker takes it. It returns nil for an
-// actor without one. With restorePoint set, the driver first resets the
-// volume to that restore point.
-func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *ateletpb.StateVolume, sandboxClass, restorePoint string) (*ateworkerpb.StateVolume, error) {
+// this node, holding contents, and returns it as the worker takes it. It
+// returns nil for an actor without one.
+func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *ateletpb.StateVolume, sandboxClass string, contents stateVolumeContents) (*ateworkerpb.StateVolume, error) {
 	if vol == nil {
 		return nil, nil
 	}
 	if s.stateVolumes == nil {
 		return nil, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
-	forms := stateVolumeForms[sandboxClass]
-	if len(forms) == 0 {
+	accepted := stateVolumeForms[sandboxClass]
+	if len(accepted) == 0 {
 		return nil, apierror.FailedPrecondition("sandbox class %q does not support state volumes", sandboxClass)
+	}
+	// Offer the forms the class accepts that the driver has on this node, in
+	// the class's order of preference.
+	var forms []statevolume.VolumeForm
+	for _, form := range accepted {
+		if slices.Contains(s.stateVolumes.forms, form) {
+			forms = append(forms, form)
+		}
+	}
+	if len(forms) == 0 {
+		return nil, apierror.FailedPrecondition("the state volume plugin offers %v on this node, and sandbox class %q accepts %v", s.stateVolumes.forms, sandboxClass, accepted)
 	}
 	targetDir := ateletpath.StateVolumeTargetDir(actor.uid)
 	if err := os.MkdirAll(targetDir, 0o700); err != nil {
@@ -177,13 +196,14 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 		return nil, err
 	}
 	resp, err := s.stateVolumes.client.PrepareVolume(ctx, &statevolume.PrepareVolumeRequest{
-		VolumeHandle:   vol.GetVolumeHandle(),
-		ActorUid:       actor.uid,
-		ActorJwt:       jwt,
-		TargetDir:      targetDir,
-		VolumeContext:  vol.GetVolumeContext(),
-		SupportedForms: forms,
-		RestorePoint:   restorePoint,
+		VolumeHandle:    vol.GetVolumeHandle(),
+		ActorUid:        actor.uid,
+		ActorJwt:        jwt,
+		TargetDir:       targetDir,
+		VolumeContext:   vol.GetVolumeContext(),
+		SupportedForms:  forms,
+		RestorePoint:    contents.restorePoint,
+		DiscardContents: contents.discard,
 	})
 	if err != nil {
 		return nil, pluginsocket.CallError(fmt.Errorf("while preparing the state volume: %w", err))
@@ -228,37 +248,32 @@ func preparedStateVolume(actorUID string) (*ateworkerpb.StateVolume, error) {
 	return rec.Attachment.toWorker()
 }
 
-// stateVolumeRestorePoint is the restore point FlushVolume records for a
-// snapshot, and PrepareVolume resets the volume to when that snapshot is
-// restored. Empty when the driver has no restore points.
-func (s *Atelet) stateVolumeRestorePoint(snapshotUUID string) string {
-	if s.stateVolumes == nil || !s.stateVolumes.restorePoints {
-		return ""
-	}
-	return snapshotUUID
-}
-
 // flushStateVolume has the driver make the actor's state volume durable, and
-// record it as the snapshot's restore point. The worker must have stopped the
-// workload. It does nothing for an actor without a prepared volume.
-func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID string) error {
+// asks it to record a restore point named after the snapshot. It returns that
+// name if the driver recorded one. A restore of the snapshot then resets the
+// volume to it. The worker must have stopped the workload. It does nothing
+// for an actor without a prepared volume.
+func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID string) (restorePoint string, err error) {
 	rec, err := readStateVolumeRecord(actorUID)
 	if err != nil || rec == nil {
-		return err
+		return "", err
 	}
 	if s.stateVolumes == nil {
-		return apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+		return "", apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
-	_, err = s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
+	resp, err := s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
 		ActorUid:     actorUID,
 		TargetDir:    ateletpath.StateVolumeTargetDir(actorUID),
-		RestorePoint: s.stateVolumeRestorePoint(snapshotUUID),
+		RestorePoint: snapshotUUID,
 	})
 	if err != nil {
-		return pluginsocket.CallError(fmt.Errorf("while flushing the state volume: %w", err))
+		return "", pluginsocket.CallError(fmt.Errorf("while flushing the state volume: %w", err))
 	}
-	return nil
+	if resp.GetRestorePointRecorded() {
+		return snapshotUUID, nil
+	}
+	return "", nil
 }
 
 // releaseStateVolume has the driver release the actor's state volume, then

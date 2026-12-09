@@ -37,6 +37,7 @@ import (
 	"go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/cmd/atelet/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
@@ -133,6 +134,7 @@ var (
 	drainTimeout = pflag.Duration("drain-timeout", 5*time.Minute, "Deadline for the graceful gRPC drain on shutdown. In-flight RPCs still running past it are forcefully cancelled.")
 
 	objectStorePluginSocket   = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/node.sock", "Unix socket of the node object-store plugin that external snapshots are fetched and uploaded through, and every sandbox asset is fetched through. A gs:// asset the plugin cannot serve is then read anonymously.")
+	stateVolumePluginSocket   = pflag.String("statevolume-plugin-socket", "", "Unix socket of the node state volume plugin that actors' state volumes are prepared through. Empty disables state volumes on this node. Worker pods must not be able to reach it, so it must not be under "+nodepath.BasePath+".")
 	snapshotUploadDelay       = pflag.Duration("snapshot-upload-delay", snapshottracker.DefaultUploadDelay, "How long after an actor's oldest snapshot not yet in object storage was taken atelet uploads the actor's latest local snapshot in the background; later while an upload is in progress or failing.")
 	snapshotDetachDelay       = pflag.Duration("snapshot-detach-delay", snapshottracker.DefaultDetachDelay, "How long an actor stays suspended on this node, its latest snapshot kept locally, before atelet detaches it in the background.")
 	snapshotUploadTimeout     = pflag.Duration("snapshot-upload-timeout", snapshottracker.DefaultUploadTimeout, "How long one snapshot upload, background or part of a detach, may run before atelet cancels and retries it, on top of the time the snapshot takes at --snapshot-upload-est-throughput-mib. Each consecutive failure doubles the next attempt's timeout, to at most 8 times the first's. 0 turns the timeout off.")
@@ -411,6 +413,27 @@ func main() {
 	defer ateapiConn.Close()
 	workerService := ateapi.NewWorkerServiceClient(ateapiConn)
 
+	var stateVolumes *stateVolumeNode
+	if *stateVolumePluginSocket != "" {
+		if nodepath.UnderBasePath(*stateVolumePluginSocket) {
+			serverboot.Fatal(ctx, "Invalid --statevolume-plugin-socket", fmt.Errorf("%s is under %s, which worker pods can write to", *stateVolumePluginSocket, nodepath.BasePath))
+		}
+		stateVolumePluginConn, err := pluginsocket.Dial(*stateVolumePluginSocket, pluginsocket.ReadyWait)
+		if err != nil {
+			serverboot.Fatal(ctx, "Failed to set up the state volume plugin client", err)
+		}
+		defer stateVolumePluginConn.Close()
+		readyCtx, cancelReady := context.WithTimeout(ctx, time.Minute)
+		err = pluginsocket.WaitReady(readyCtx, stateVolumePluginConn)
+		if err == nil {
+			stateVolumes, err = newStateVolumeNode(readyCtx, statevolume.NewNodeProviderClient(stateVolumePluginConn), workerService)
+		}
+		cancelReady()
+		if err != nil {
+			serverboot.Fatal(ctx, "State volume plugin is not serving", err)
+		}
+	}
+
 	if err := snapshottracker.MigrateSnapshotStateFiles(); err != nil {
 		serverboot.Fatal(ctx, "Failed to migrate the actors' snapshot state files", err)
 	}
@@ -421,6 +444,7 @@ func main() {
 	store := &trackerStore{}
 	snapshots := snapshottracker.New(trackerCtx, store, clock.RealClock{},
 		snapshottracker.WithBootCheck(localSnapshotBootCheck(bootID)),
+		snapshottracker.WithRelease(store.ReleaseStateVolume),
 		snapshottracker.WithUploadDelay(*snapshotUploadDelay),
 		snapshottracker.WithDetachDelay(*snapshotDetachDelay),
 		snapshottracker.WithUploadTimeout(*snapshotUploadTimeout),
@@ -456,6 +480,7 @@ func main() {
 		snapshots,
 		workerService,
 		bootID,
+		stateVolumes,
 	)
 	store.s = wmService
 	snapshots.Start()
@@ -760,6 +785,9 @@ type Atelet struct {
 	bootID string
 	// checkpointTimeout is defaultCheckpointTimeout. Shortened in tests.
 	checkpointTimeout time.Duration
+	// stateVolumes prepares actors' state volumes. nil when atelet has no
+	// state volume plugin.
+	stateVolumes *stateVolumeNode
 }
 
 // defaultCheckpointTimeout bounds a Checkpoint once it detaches from the
@@ -796,6 +824,7 @@ func NewService(
 	snapshots *snapshottracker.Tracker,
 	workers ateapi.WorkerServiceClient,
 	bootID string,
+	stateVolumes *stateVolumeNode,
 ) *Atelet {
 	wms := &Atelet{
 		workerDialer:       workerDialer,
@@ -815,6 +844,7 @@ func NewService(
 		workerActorJWTs:    newWorkerActorJWTs(workers),
 		bootID:             bootID,
 		checkpointTimeout:  defaultCheckpointTimeout,
+		stateVolumes:       stateVolumes,
 	}
 	return wms
 }
@@ -825,6 +855,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}
 
 	actorUID := req.GetActorUid()
+	actor := actorRef{atespace: req.GetAtespace(), name: req.GetActorName(), uid: actorUID}
 	actorRef := resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}
 
 	// The sandbox binaries are the runtime the control plane assigned the
@@ -911,6 +942,10 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups); err != nil {
 		return nil, err
 	}
+	stateVolume, err := s.prepareStateVolume(ctx, actor, req.GetStateVolume(), sandboxRec.SandboxClass, "")
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := s.dialWorker(ctx, req.GetWorkerPodUid())
 	if err != nil {
@@ -938,6 +973,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		ActorDirs:             ateletpath.ActorDirs(actorUID),
 		EgressGateway:         toWorkerEgressGateway(req.GetEgressGateway()),
 		Resources:             toAteworkerResources(req.GetResources()),
+		StateVolume:           stateVolume,
 	})
 	if err != nil {
 		return nil, workerCallError("RunWorkload", err)
@@ -1093,6 +1129,11 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 
 	checkpointDir := ateletpath.CheckpointStateDir(actorUID)
 
+	stateVolume, err := preparedStateVolume(actorUID)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := s.dialWorker(opCtx, req.GetWorkerPodUid())
 	if err != nil {
 		return nil, err
@@ -1117,6 +1158,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 		Fidelity:              toWorkerFidelity(req.GetSnapshot().GetFidelity()),
 		ActorUid:              actorUID,
 		ActorDirs:             ateletpath.ActorDirs(actorUID),
+		StateVolume:           stateVolume,
 	})
 	dWorker = time.Since(tWorker)
 	if err != nil {
@@ -1145,8 +1187,16 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	sandboxRec.ActorTemplateAtespace = req.GetActorTemplateAtespace()
 	sandboxRec.ActorTemplateName = req.GetActorTemplateName()
 	sandboxRec.Fidelity = ateattr.SnapshotFidelityValue(req.GetSnapshot().GetFidelity())
+	sandboxRec.OnStateVolume = resp.GetOnStateVolume()
 
 	tPersist := time.Now()
+	// The snapshot leaves out what the state volume holds, so the volume is
+	// made durable before the snapshot commits. A retried Checkpoint flushes
+	// again.
+	if err := s.flushStateVolume(opCtx, actorUID, req.GetSnapshot().GetSnapshotUuid()); err != nil {
+		dPersist = time.Since(tPersist)
+		return nil, err
+	}
 	var state *ateletpb.ActorSnapshotState
 	switch mode := req.GetUploadConfig().GetMode(); mode {
 	case ateletpb.UploadMode_UPLOAD_MODE_DEFERRED:
@@ -1258,6 +1308,11 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 			return fmt.Errorf("while resetting actor dirs: %w", err)
 		}
 	} else {
+		// No local snapshot keeps the actor on this node, so another node
+		// may prepare its state volume next.
+		if err := s.releaseStateVolume(ctx, actorUID); err != nil {
+			return err
+		}
 		if err := actordirs.RemoveActorFilesExceptState(actorUID); err != nil {
 			return fmt.Errorf("while removing actor files: %w", err)
 		}
@@ -1579,6 +1634,12 @@ func (st *trackerStore) UploadLocalSnapshot(ctx context.Context, actorUID string
 	return uploaded, err
 }
 
+// ReleaseStateVolume releases the actor's state volume with
+// releaseStateVolume.
+func (st *trackerStore) ReleaseStateVolume(ctx context.Context, actorUID string) error {
+	return st.s.releaseStateVolume(ctx, actorUID)
+}
+
 // errUnusableLocalSnapshot marks a node-local snapshot that is present on disk
 // (not simply absent) but cannot be used: its manifest cannot be read or
 // parsed, was written before the node last rebooted (its files may be torn),
@@ -1851,6 +1912,17 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	}
 	tMount := time.Now()
 	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups)
+	// A snapshot taken with the state volume restores onto the volume as it
+	// was at that checkpoint. One with archives replaces what the volume
+	// holds, so the volume is prepared as it is.
+	var stateVolume *ateworkerpb.StateVolume
+	if mountErr == nil {
+		restorePoint := ""
+		if sandboxRec.OnStateVolume {
+			restorePoint = s.stateVolumeRestorePoint(req.GetSnapshot().GetSnapshotUuid())
+		}
+		stateVolume, mountErr = s.prepareStateVolume(ctx, actor, req.GetStateVolume(), runtimeRec.SandboxClass, restorePoint)
+	}
 	dMount = time.Since(tMount)
 	if mountErr != nil {
 		return nil, mountErr
@@ -1897,6 +1969,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		PreserveRestoreDir:    directLocal,
 		EgressGateway:         toWorkerEgressGateway(req.GetEgressGateway()),
 		Resources:             toAteworkerResources(req.GetResources()),
+		StateVolume:           stateVolume,
 	})
 	dWorker = time.Since(tWorker)
 	if err != nil {
@@ -2074,6 +2147,9 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
 		return nil, fmt.Errorf("failed to unmount external volumes during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
+	if err := s.releaseStateVolume(ctx, actorUID); err != nil {
+		return nil, fmt.Errorf("failed to release the state volume during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
+	}
 
 	// The actor is gone, so no local snapshot of it can ever be restored again.
 	// Forget cancels the actor's background upload or detach in progress and
@@ -2163,6 +2239,10 @@ func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.Te
 	if err != nil {
 		return apierror.InvalidArgument("invalid workload spec: %v", err)
 	}
+	stateVolume, err := preparedStateVolume(actorUID)
+	if err != nil {
+		return fmt.Errorf("failed to read the state volume record during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
+	}
 	if _, err := client.TerminateWorkload(ctx, &ateworkerpb.TerminateWorkloadRequest{
 		Atespace:              req.GetAtespace(),
 		ActorName:             req.GetActorName(),
@@ -2172,6 +2252,7 @@ func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.Te
 		RunscPath:             runscPathFor(assetPaths),
 		Spec:                  spec,
 		ActorDirs:             ateletpath.ActorDirs(actorUID),
+		StateVolume:           stateVolume,
 	}); err != nil {
 		switch status.Code(err) {
 		case codes.NotFound:

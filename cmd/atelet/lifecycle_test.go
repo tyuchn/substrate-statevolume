@@ -61,10 +61,14 @@ func useTempNodeDirs(t *testing.T) {
 	t.Helper()
 	root := t.TempDir()
 	origActors, origSnapshots := nodepath.ActorsDir, nodepath.SnapshotsDir
+	origStateVolumes, origStateVolumeRecords := ateletpath.StateVolumesDir, ateletpath.StateVolumeRecordsDir
 	nodepath.ActorsDir = filepath.Join(root, "actors")
 	nodepath.SnapshotsDir = filepath.Join(root, "snapshots")
+	ateletpath.StateVolumesDir = filepath.Join(root, "state-volumes")
+	ateletpath.StateVolumeRecordsDir = filepath.Join(root, "state-volume-records")
 	t.Cleanup(func() {
 		nodepath.ActorsDir, nodepath.SnapshotsDir = origActors, origSnapshots
+		ateletpath.StateVolumesDir, ateletpath.StateVolumeRecordsDir = origStateVolumes, origStateVolumeRecords
 	})
 }
 
@@ -124,6 +128,27 @@ type fakeWorker struct {
 	stoppedByResp *ateworkerpb.CheckpointWorkloadResponse
 	// terminations counts TerminateWorkload calls.
 	terminations atomic.Int32
+	// stateVolumes records the state volume each RPC arrived with, by RPC
+	// name. A checkpoint that arrives with one reports its snapshot as taken
+	// with the volume, as the micro-VM worker does.
+	stateVolumes map[string]*ateworkerpb.StateVolume
+}
+
+func (f *fakeWorker) recordStateVolume(rpc string, volume *ateworkerpb.StateVolume) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stateVolumes == nil {
+		f.stateVolumes = map[string]*ateworkerpb.StateVolume{}
+	}
+	f.stateVolumes[rpc] = volume
+}
+
+// stateVolume returns the state volume the most recent call of rpc arrived
+// with.
+func (f *fakeWorker) stateVolume(rpc string) *ateworkerpb.StateVolume {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stateVolumes[rpc]
 }
 
 // setStoppedBy records the response of the checkpoint that stopped the
@@ -162,6 +187,7 @@ func (f *fakeWorker) recordActorDirs(rpc string, actorDirs *ateworkerpb.ActorDir
 
 func (f *fakeWorker) RunWorkload(_ context.Context, req *ateworkerpb.RunWorkloadRequest) (*ateworkerpb.RunWorkloadResponse, error) {
 	f.recordActorDirs("RunWorkload", req.GetActorDirs())
+	f.recordStateVolume("RunWorkload", req.GetStateVolume())
 	if f.runErr != nil {
 		return nil, f.runErr
 	}
@@ -174,6 +200,7 @@ func (f *fakeWorker) RunWorkload(_ context.Context, req *ateworkerpb.RunWorkload
 
 func (f *fakeWorker) CheckpointWorkload(ctx context.Context, req *ateworkerpb.CheckpointWorkloadRequest) (*ateworkerpb.CheckpointWorkloadResponse, error) {
 	f.recordActorDirs("CheckpointWorkload", req.GetActorDirs())
+	f.recordStateVolume("CheckpointWorkload", req.GetStateVolume())
 	f.recordFidelity("CheckpointWorkload", req.GetFidelity())
 	if f.checkpointErr != nil {
 		return nil, f.checkpointErr
@@ -200,6 +227,7 @@ func (f *fakeWorker) CheckpointWorkload(ctx context.Context, req *ateworkerpb.Ch
 	resp := &ateworkerpb.CheckpointWorkloadResponse{
 		SnapshotFiles: names,
 		Capabilities:  proto.CloneOf(f.checkpointCapabilities),
+		OnStateVolume: req.GetStateVolume() != nil,
 	}
 	if f.stopsWorkload {
 		f.setStoppedBy(resp)
@@ -215,6 +243,7 @@ func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.Restore
 	f.activationUID = req.GetActivationUid()
 	f.mu.Unlock()
 	f.recordActorDirs("RestoreWorkload", req.GetActorDirs())
+	f.recordStateVolume("RestoreWorkload", req.GetStateVolume())
 	f.recordFidelity("RestoreWorkload", req.GetFidelity())
 	f.preserveRestoreDir = req.GetPreserveRestoreDir()
 	if f.onRestore != nil {
@@ -239,6 +268,7 @@ func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.Restore
 func (f *fakeWorker) TerminateWorkload(_ context.Context, req *ateworkerpb.TerminateWorkloadRequest) (*ateworkerpb.TerminateWorkloadResponse, error) {
 	f.terminations.Add(1)
 	f.recordActorDirs("TerminateWorkload", req.GetActorDirs())
+	f.recordStateVolume("TerminateWorkload", req.GetStateVolume())
 	if f.onTerminate != nil {
 		if err := f.onTerminate(); err != nil {
 			return nil, err
@@ -1552,6 +1582,18 @@ type pluginActor struct {
 
 func runPluginActor(t *testing.T) *pluginActor {
 	t.Helper()
+	a := newPluginActor(t)
+	advertiseRuntime(t, a.s, a.rec)
+	if _, err := a.s.Run(t.Context(), a.runRequest(t)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return a
+}
+
+// newPluginActor is runPluginActor before the actor's runtime is advertised
+// and the actor runs.
+func newPluginActor(t *testing.T) *pluginActor {
+	t.Helper()
 	useTempNodeDirs(t)
 
 	a := &pluginActor{
@@ -1575,9 +1617,13 @@ func runPluginActor(t *testing.T) *pluginActor {
 	a.spec = &ateletpb.WorkloadSpec{
 		Containers: []*ateletpb.Container{{Name: "app", Image: pinnedImage, Command: []string{"/bin/app"}}},
 	}
+	return a
+}
 
-	advertiseRuntime(t, a.s, a.rec)
-	if _, err := a.s.Run(t.Context(), &ateletpb.RunRequest{
+// runRequest is the RunRequest the control plane sends to start the actor.
+func (a *pluginActor) runRequest(t *testing.T) *ateletpb.RunRequest {
+	t.Helper()
+	return &ateletpb.RunRequest{
 		Atespace:              "ate-demo",
 		ActorName:             "counter",
 		ActorUid:              pluginActorUID,
@@ -1586,10 +1632,7 @@ func runPluginActor(t *testing.T) *pluginActor {
 		WorkerPodUid:          pluginWorkerPodUID,
 		SandboxRuntime:        runtimeFor(t, a.rec),
 		Spec:                  a.spec,
-	}); err != nil {
-		t.Fatalf("Run: %v", err)
 	}
-	return a
 }
 
 // snapshot is the Snapshot the control plane names for the actor's checkpoint

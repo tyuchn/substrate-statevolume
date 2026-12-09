@@ -157,6 +157,9 @@ type Tracker struct {
 	// the other files of an actor not started since (see
 	// prunePreRebootLocalLocked).
 	fromCurrentBoot func(actorUID, snapshotUUID string) bool
+	// release, if set, releases what else the node holds for an actor. A
+	// detach calls it before it deletes the actor's files.
+	release func(ctx context.Context, actorUID string) error
 	// uploadDelay is how long after UndurableSince the actor's latest local
 	// snapshot becomes due for background upload: DefaultUploadDelay unless
 	// WithUploadDelay sets it.
@@ -237,6 +240,16 @@ type Option func(*Tracker)
 func WithBootCheck(fromCurrentBoot func(actorUID, snapshotUUID string) bool) Option {
 	return func(t *Tracker) {
 		t.fromCurrentBoot = fromCurrentBoot
+	}
+}
+
+// WithRelease sets the function a detach calls, once the actor's latest
+// snapshot is durable and before it deletes the actor's files, to release what
+// else the node holds for the actor, such as its state volume. A failure fails
+// the detach, which is then retried.
+func WithRelease(release func(ctx context.Context, actorUID string) error) Option {
+	return func(t *Tracker) {
+		t.release = release
 	}
 }
 

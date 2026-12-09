@@ -1,0 +1,291 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+// State volumes.
+//
+// An actor's state volume holds its rootfs changes and durable-dir volumes
+// between activations. atelet has the node plugin prepare the volume before a
+// Run or Restore reaches the worker, flush it once a Checkpoint has stopped
+// the workload, and release it when the actor's files leave the node: at a
+// detach, a Terminate, or a Checkpoint that keeps no local snapshot. In
+// between, a suspended actor's volume stays prepared, so resuming it here
+// does not wait for the driver.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
+	statevolume "go.ate.dev/substrate/api/statevolume/v1"
+	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
+	"go.ate.dev/substrate/cmd/atelet/internal/atomicfile"
+	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/nodepath"
+	"go.ate.dev/substrate/internal/pluginsocket"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/pkg/sandboxclass"
+)
+
+// stateVolumeAudience is the audience of the worker-for-actor JWT that
+// PrepareVolume carries.
+const stateVolumeAudience = "statevolume-plugin.ate.dev"
+
+// stateVolumeForms lists the state volume forms each sandbox class accepts,
+// most preferred first.
+//
+// TODO: have workers advertise the forms they accept when they register.
+var stateVolumeForms = map[string][]statevolume.VolumeForm{
+	sandboxclass.MicroVM: {statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+}
+
+// workerStateVolumeForms maps a plugin API form to the worker's.
+var workerStateVolumeForms = map[statevolume.VolumeForm]ateworkerpb.StateVolumeForm{
+	statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK,
+	statevolume.VolumeForm_VOLUME_FORM_HOST_DIR:       ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR,
+	statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE:      ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
+}
+
+// stateVolumeNode is the node plugin atelet prepares state volumes through.
+type stateVolumeNode struct {
+	client statevolume.NodeProviderClient
+	// restorePoints is whether the driver records a restore point at
+	// FlushVolume and resets a volume to one at PrepareVolume.
+	restorePoints bool
+	jwts          *workerActorJWTs
+}
+
+// newStateVolumeNode asks the plugin behind client for its capabilities.
+func newStateVolumeNode(ctx context.Context, client statevolume.NodeProviderClient, workers ateapi.WorkerServiceClient) (*stateVolumeNode, error) {
+	caps, err := client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("while getting the state volume plugin's capabilities: %w", err)
+	}
+	jwts := newWorkerActorJWTs(workers)
+	jwts.audience = stateVolumeAudience
+	return &stateVolumeNode{client: client, restorePoints: caps.GetRestorePoints(), jwts: jwts}, nil
+}
+
+// stateVolumeRecord is the state volume atelet prepared for an actor on this
+// node. Checkpoint, Terminate and detach read it, since the control plane
+// names the volume only on Run and Restore.
+type stateVolumeRecord struct {
+	VolumeHandle string `json:"volumeHandle"`
+	// Unset until PrepareVolume has returned.
+	Attachment *stateVolumeAttachment `json:"attachment,omitempty"`
+}
+
+// stateVolumeAttachment is the worker's view of a prepared volume.
+type stateVolumeAttachment struct {
+	Form         string   `json:"form"`
+	Path         string   `json:"path"`
+	Fstype       string   `json:"fstype,omitempty"`
+	MountOptions []string `json:"mountOptions,omitempty"`
+}
+
+func (a *stateVolumeAttachment) toWorker() (*ateworkerpb.StateVolume, error) {
+	form, ok := ateworkerpb.StateVolumeForm_value[a.Form]
+	if !ok {
+		return nil, fmt.Errorf("unknown state volume form %q", a.Form)
+	}
+	return &ateworkerpb.StateVolume{
+		Form:         ateworkerpb.StateVolumeForm(form),
+		Path:         a.Path,
+		Fstype:       a.Fstype,
+		MountOptions: a.MountOptions,
+	}, nil
+}
+
+func writeStateVolumeRecord(actorUID string, rec *stateVolumeRecord) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("while marshaling the state volume record: %w", err)
+	}
+	path := ateletpath.StateVolumeRecordFile(actorUID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return wrapFileSystemErr("while creating the state volume record directory", err)
+	}
+	if err := atomicfile.Write(path, data, 0o600); err != nil {
+		return wrapFileSystemErr("while writing the state volume record", err)
+	}
+	return nil
+}
+
+// readStateVolumeRecord returns nil when atelet holds no state volume for the
+// actor.
+func readStateVolumeRecord(actorUID string) (*stateVolumeRecord, error) {
+	data, err := os.ReadFile(ateletpath.StateVolumeRecordFile(actorUID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, wrapFileSystemErr("while reading the state volume record", err)
+	}
+	rec := &stateVolumeRecord{}
+	if err := json.Unmarshal(data, rec); err != nil {
+		return nil, fmt.Errorf("while parsing the state volume record: %w", err)
+	}
+	return rec, nil
+}
+
+// prepareStateVolume has the driver make the actor's state volume usable on
+// this node, and returns it as the worker takes it. It returns nil for an
+// actor without one. With restorePoint set, the driver first resets the
+// volume to that restore point.
+func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *ateletpb.StateVolume, sandboxClass, restorePoint string) (*ateworkerpb.StateVolume, error) {
+	if vol == nil {
+		return nil, nil
+	}
+	if s.stateVolumes == nil {
+		return nil, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+	}
+	forms := stateVolumeForms[sandboxClass]
+	if len(forms) == 0 {
+		return nil, apierror.FailedPrecondition("sandbox class %q does not support state volumes", sandboxClass)
+	}
+	targetDir := ateletpath.StateVolumeTargetDir(actor.uid)
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return nil, wrapFileSystemErr("while creating the state volume directory", err)
+	}
+	// Recorded before the call, so the volume is released even if atelet
+	// stops before the driver answers.
+	rec := &stateVolumeRecord{VolumeHandle: vol.GetVolumeHandle()}
+	if err := writeStateVolumeRecord(actor.uid, rec); err != nil {
+		return nil, err
+	}
+	jwt, err := s.stateVolumes.jwts.get(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.stateVolumes.client.PrepareVolume(ctx, &statevolume.PrepareVolumeRequest{
+		VolumeHandle:   vol.GetVolumeHandle(),
+		ActorUid:       actor.uid,
+		ActorJwt:       jwt,
+		TargetDir:      targetDir,
+		VolumeContext:  vol.GetVolumeContext(),
+		SupportedForms: forms,
+		RestorePoint:   restorePoint,
+	})
+	if err != nil {
+		return nil, pluginsocket.CallError(fmt.Errorf("while preparing the state volume: %w", err))
+	}
+	attachment, err := checkStateVolumeAttachment(resp.GetAttachment(), forms)
+	if err != nil {
+		return nil, apierror.Internal("the state volume plugin returned an unusable attachment: %v", err)
+	}
+	rec.Attachment = attachment
+	if err := writeStateVolumeRecord(actor.uid, rec); err != nil {
+		return nil, err
+	}
+	return attachment.toWorker()
+}
+
+// checkStateVolumeAttachment checks what the driver returned: one of the
+// forms atelet offered, at an absolute, clean path under nodepath.BasePath,
+// which is the only part of the node a worker reaches.
+func checkStateVolumeAttachment(a *statevolume.VolumeAttachment, offered []statevolume.VolumeForm) (*stateVolumeAttachment, error) {
+	if !slices.Contains(offered, a.GetForm()) {
+		return nil, fmt.Errorf("form %v was not offered", a.GetForm())
+	}
+	p := a.GetPath()
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || !nodepath.UnderBasePath(p) {
+		return nil, fmt.Errorf("path %q is not an absolute, clean path under %s", p, nodepath.BasePath)
+	}
+	return &stateVolumeAttachment{
+		Form:         workerStateVolumeForms[a.GetForm()].String(),
+		Path:         p,
+		Fstype:       a.GetFstype(),
+		MountOptions: a.GetMountOptions(),
+	}, nil
+}
+
+// preparedStateVolume returns the state volume atelet prepared for the actor,
+// as the worker takes it, or nil if it prepared none.
+func preparedStateVolume(actorUID string) (*ateworkerpb.StateVolume, error) {
+	rec, err := readStateVolumeRecord(actorUID)
+	if err != nil || rec == nil || rec.Attachment == nil {
+		return nil, err
+	}
+	return rec.Attachment.toWorker()
+}
+
+// stateVolumeRestorePoint is the restore point FlushVolume records for a
+// snapshot, and PrepareVolume resets the volume to when that snapshot is
+// restored. Empty when the driver has no restore points.
+func (s *Atelet) stateVolumeRestorePoint(snapshotUUID string) string {
+	if s.stateVolumes == nil || !s.stateVolumes.restorePoints {
+		return ""
+	}
+	return snapshotUUID
+}
+
+// flushStateVolume has the driver make the actor's state volume durable, and
+// record it as the snapshot's restore point. The worker must have stopped the
+// workload. It does nothing for an actor without a prepared volume.
+func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID string) error {
+	rec, err := readStateVolumeRecord(actorUID)
+	if err != nil || rec == nil {
+		return err
+	}
+	if s.stateVolumes == nil {
+		return apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+	}
+	_, err = s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
+		VolumeHandle: rec.VolumeHandle,
+		ActorUid:     actorUID,
+		TargetDir:    ateletpath.StateVolumeTargetDir(actorUID),
+		RestorePoint: s.stateVolumeRestorePoint(snapshotUUID),
+	})
+	if err != nil {
+		return pluginsocket.CallError(fmt.Errorf("while flushing the state volume: %w", err))
+	}
+	return nil
+}
+
+// releaseStateVolume has the driver release the actor's state volume, then
+// forgets it. It does nothing for an actor without a prepared volume. The
+// volume's directory is removed only if the driver left it empty, so a failed
+// unmount never becomes a deletion of the volume's contents.
+func (s *Atelet) releaseStateVolume(ctx context.Context, actorUID string) error {
+	rec, err := readStateVolumeRecord(actorUID)
+	if err != nil || rec == nil {
+		return err
+	}
+	if s.stateVolumes == nil {
+		return apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+	}
+	targetDir := ateletpath.StateVolumeTargetDir(actorUID)
+	if _, err := s.stateVolumes.client.ReleaseVolume(ctx, &statevolume.ReleaseVolumeRequest{
+		VolumeHandle: rec.VolumeHandle,
+		ActorUid:     actorUID,
+		TargetDir:    targetDir,
+	}); err != nil {
+		return pluginsocket.CallError(fmt.Errorf("while releasing the state volume: %w", err))
+	}
+	if err := os.Remove(targetDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return wrapFileSystemErr("while removing the state volume directory", err)
+	}
+	if err := os.Remove(ateletpath.StateVolumeRecordFile(actorUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return wrapFileSystemErr("while removing the state volume record", err)
+	}
+	return nil
+}

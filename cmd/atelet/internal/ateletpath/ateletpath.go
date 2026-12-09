@@ -270,6 +270,27 @@ func ExternalVolumeHostPath(actorUID, volumeName string) string {
 
 // ActorDirs is the directory set atelet passes to worker for an actor. worker
 // takes these from the request rather than deriving them from the actor UID.
+// StateVolumesDir is the parent of the per-actor directories state volume
+// drivers mount or bind under. It is apart from ActorsDir, where atelet
+// deletes whole trees, so a volume left mounted is never deleted through.
+var StateVolumesDir = filepath.Join(nodepath.BasePath, "state-volumes")
+
+// StateVolumeTargetDir is the directory reserved for the driver of the
+// actor's state volume.
+func StateVolumeTargetDir(actorUID string) string {
+	return filepath.Join(StateVolumesDir, actorUID)
+}
+
+// StateVolumeRecordsDir holds atelet's record of the state volume it prepared
+// for each actor. It is under AteletBasePath, which worker pods do not mount.
+var StateVolumeRecordsDir = filepath.Join(AteletBasePath, "state-volumes")
+
+// StateVolumeRecordFile records the state volume atelet prepared for the
+// actor.
+func StateVolumeRecordFile(actorUID string) string {
+	return filepath.Join(StateVolumeRecordsDir, actorUID+".json")
+}
+
 func ActorDirs(actorUID string) *ateworkerpb.ActorDirs {
 	return &ateworkerpb.ActorDirs{
 		RootDir:                   ActorPath(actorUID),

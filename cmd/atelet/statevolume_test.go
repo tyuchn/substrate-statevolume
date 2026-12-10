@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -574,5 +575,93 @@ func TestReleaseKeepsPopulatedTargetDir(t *testing.T) {
 	}
 	if _, err := os.Stat(left); err != nil {
 		t.Errorf("file in the target dir after release: %v, want it kept", err)
+	}
+}
+
+type fakeNodeProviderServer struct {
+	statevolume.UnimplementedNodeProviderServer
+	form statevolume.VolumeForm
+}
+
+func (f *fakeNodeProviderServer) GetCapabilities(_ context.Context, _ *statevolume.GetCapabilitiesRequest) (*statevolume.GetCapabilitiesResponse, error) {
+	return &statevolume.GetCapabilitiesResponse{SupportedForms: []statevolume.VolumeForm{f.form}}, nil
+}
+
+func startNodeProviderUnixServer(t *testing.T, sockPath string, form statevolume.VolumeForm) func() {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(sockPath)
+	lis, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Listen(%s): %v", sockPath, err)
+	}
+	srv := grpc.NewServer()
+	statevolume.RegisterNodeProviderServer(srv, &fakeNodeProviderServer{form: form})
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	stop := func() {
+		srv.Stop()
+		_ = lis.Close()
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// A node plugin deployed after atelet boots is discovered lazily under
+// pluginRoot, and a restarted plugin binding a fresh socket inode re-dials.
+func TestDynamicStateVolumeNodeDiscoveryAndRotation(t *testing.T) {
+	pluginRoot := t.TempDir()
+	node := newDynamicStateVolumeNode(nil, "", pluginRoot)
+	t.Cleanup(node.close)
+
+	if _, err := node.getClient(); apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("before plugin exists: err = %v (code %v), want FailedPrecondition", err, apierror.Code(err))
+	}
+
+	// Unrelated CSI sockets do not match state volume discovery.
+	unrelated := filepath.Join(pluginRoot, "pd.csi.storage.gke.io", "csi.sock")
+	startNodeProviderUnixServer(t, unrelated, statevolume.VolumeForm_VOLUME_FORM_HOST_DIR)
+	if _, err := node.getClient(); apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("with only unrelated CSI socket: err = %v, want FailedPrecondition", err)
+	}
+
+	// Installing a statevolume plugin socket makes Capabilities succeed.
+	sock1 := filepath.Join(pluginRoot, "statevolume-glovebox", "node.sock")
+	stop1 := startNodeProviderUnixServer(t, sock1, statevolume.VolumeForm_VOLUME_FORM_HOST_DIR)
+	c1, err := node.getClient()
+	if err != nil {
+		t.Fatalf("getClient after plugin starts: %v", err)
+	}
+	caps, err := c1.GetCapabilities(t.Context(), &statevolume.GetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatalf("GetCapabilities: %v", err)
+	}
+	if !slices.Equal(caps.GetSupportedForms(), []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR}) {
+		t.Fatalf("forms = %v, want HOST_DIR", caps.GetSupportedForms())
+	}
+
+	// Replacing the socket with a new inode re-dials the new server.
+	stop1()
+	startNodeProviderUnixServer(t, sock1, statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK)
+	c2, err := node.getClient()
+	if err != nil {
+		t.Fatalf("getClient after socket recreation: %v", err)
+	}
+	caps, err = c2.GetCapabilities(t.Context(), &statevolume.GetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatalf("GetCapabilities after recreation: %v", err)
+	}
+	if !slices.Equal(caps.GetSupportedForms(), []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK}) {
+		t.Fatalf("forms after restart = %v, want VHOST_USER_BLK", caps.GetSupportedForms())
+	}
+
+	// A second matching statevolume plugin socket fails loudly as ambiguous.
+	sock2 := filepath.Join(pluginRoot, "statevolume-other", "node.sock")
+	startNodeProviderUnixServer(t, sock2, statevolume.VolumeForm_VOLUME_FORM_HOST_DIR)
+	if _, err := node.getClient(); apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("with two matching sockets: err = %v (code %v), want FailedPrecondition", err, apierror.Code(err))
 	}
 }

@@ -37,7 +37,6 @@ import (
 	"go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
-	statevolume "go.ate.dev/substrate/api/statevolume/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/cmd/atelet/internal/apivalidation"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
@@ -134,7 +133,7 @@ var (
 	drainTimeout = pflag.Duration("drain-timeout", 5*time.Minute, "Deadline for the graceful gRPC drain on shutdown. In-flight RPCs still running past it are forcefully cancelled.")
 
 	objectStorePluginSocket   = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/node.sock", "Unix socket of the node object-store plugin that external snapshots are fetched and uploaded through, and every sandbox asset is fetched through. A gs:// asset the plugin cannot serve is then read anonymously.")
-	stateVolumePluginSocket   = pflag.String("statevolume-plugin-socket", "", "Unix socket of the node state volume plugin that actors' state volumes are prepared through. Empty disables state volumes on this node. Worker pods must not be able to reach it, so it must not be under "+nodepath.BasePath+".")
+	stateVolumePluginSocket   = pflag.String("statevolume-plugin-socket", "", "Optional Unix socket path of the node state volume plugin. When empty and the StateVolumes preview gate is enabled, atelet discovers the socket dynamically under /var/lib/kubelet/plugins. Worker pods must not reach it, so it must not be under "+nodepath.BasePath+".")
 	snapshotUploadDelay       = pflag.Duration("snapshot-upload-delay", snapshottracker.DefaultUploadDelay, "How long after an actor's oldest snapshot not yet in object storage was taken atelet uploads the actor's latest local snapshot in the background; later while an upload is in progress or failing.")
 	snapshotDetachDelay       = pflag.Duration("snapshot-detach-delay", snapshottracker.DefaultDetachDelay, "How long an actor stays suspended on this node, its latest snapshot kept locally, before atelet detaches it in the background.")
 	snapshotUploadTimeout     = pflag.Duration("snapshot-upload-timeout", snapshottracker.DefaultUploadTimeout, "How long one snapshot upload, background or part of a detach, may run before atelet cancels and retries it, on top of the time the snapshot takes at --snapshot-upload-est-throughput-mib. Each consecutive failure doubles the next attempt's timeout, to at most 8 times the first's. 0 turns the timeout off.")
@@ -158,7 +157,8 @@ func main() {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		serverboot.Fatal(ctx, "Invalid --log-level", err)
 	}
-	if _, err := preview.New(*previewFlags...); err != nil {
+	previewGates, err := preview.New(*previewFlags...)
+	if err != nil {
 		serverboot.Fatal(ctx, "Invalid --preview", err)
 	}
 	if err := pprofCfg.Validate(); err != nil {
@@ -418,20 +418,12 @@ func main() {
 		if nodepath.UnderBasePath(*stateVolumePluginSocket) {
 			serverboot.Fatal(ctx, "Invalid --statevolume-plugin-socket", fmt.Errorf("%s is under %s, which worker pods can write to", *stateVolumePluginSocket, nodepath.BasePath))
 		}
-		stateVolumePluginConn, err := pluginsocket.Dial(*stateVolumePluginSocket, pluginsocket.ReadyWait)
-		if err != nil {
-			serverboot.Fatal(ctx, "Failed to set up the state volume plugin client", err)
-		}
-		defer stateVolumePluginConn.Close()
-		readyCtx, cancelReady := context.WithTimeout(ctx, time.Minute)
-		err = pluginsocket.WaitReady(readyCtx, stateVolumePluginConn)
-		if err == nil {
-			stateVolumes, err = newStateVolumeNode(readyCtx, statevolume.NewNodeProviderClient(stateVolumePluginConn), workerService)
-		}
-		cancelReady()
-		if err != nil {
-			serverboot.Fatal(ctx, "State volume plugin is not serving", err)
-		}
+		stateVolumes = newDynamicStateVolumeNode(workerService, *stateVolumePluginSocket, "")
+	} else if previewGates.IsEnabled(preview.GateStateVolumes) {
+		stateVolumes = newDynamicStateVolumeNode(workerService, "", defaultStateVolumePluginDir)
+	}
+	if stateVolumes != nil {
+		defer stateVolumes.close()
 	}
 
 	if err := snapshottracker.MigrateSnapshotStateFiles(); err != nil {

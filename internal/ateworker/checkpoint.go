@@ -49,6 +49,7 @@ type checkpointRecord struct {
 	SnapshotFiles        []string                     `json:"snapshot_files,omitempty"`
 	DataSnapshotFiles    []string                     `json:"data_snapshot_files,omitempty"`
 	RequiredCapabilities []string                     `json:"required_capabilities,omitempty"`
+	OnStateVolume        bool                         `json:"on_state_volume,omitempty"`
 }
 
 // RecordCheckpoint writes the completion marker into checkpointDir so a retry
@@ -61,6 +62,7 @@ func RecordCheckpoint(checkpointDir, bootID string, fidelity ateworkerpb.Snapsho
 		SnapshotFiles:        resp.GetSnapshotFiles(),
 		DataSnapshotFiles:    resp.GetDataSnapshotFiles(),
 		RequiredCapabilities: resp.GetCapabilities().GetRequired(),
+		OnStateVolume:        resp.GetOnStateVolume(),
 	})
 	if err != nil {
 		return err
@@ -86,8 +88,10 @@ func ReuseCheckpoint(checkpointDir, bootID string, fidelity ateworkerpb.Snapshot
 		return nil
 	}
 	// DataSnapshotFiles is the VOLUMES subset of SnapshotFiles: the same file
-	// set on VOLUMES, and a strict subset on ROOTFS/MEMORY.
-	if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES {
+	// set on VOLUMES, and a strict subset on ROOTFS/MEMORY unless a state
+	// volume holds the rootfs uppers and durable-dir volumes.
+	switch {
+	case fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES:
 		if len(rec.SnapshotFiles) != len(rec.DataSnapshotFiles) {
 			return nil
 		}
@@ -96,7 +100,11 @@ func ReuseCheckpoint(checkpointDir, bootID string, fidelity ateworkerpb.Snapshot
 				return nil
 			}
 		}
-	} else if len(rec.SnapshotFiles) == 0 || len(rec.DataSnapshotFiles) >= len(rec.SnapshotFiles) {
+	case rec.OnStateVolume:
+		if len(rec.SnapshotFiles) == 0 || len(rec.DataSnapshotFiles) > len(rec.SnapshotFiles) {
+			return nil
+		}
+	case len(rec.SnapshotFiles) == 0 || len(rec.DataSnapshotFiles) >= len(rec.SnapshotFiles):
 		return nil
 	}
 	for _, f := range rec.DataSnapshotFiles {
@@ -113,6 +121,7 @@ func ReuseCheckpoint(checkpointDir, bootID string, fidelity ateworkerpb.Snapshot
 	resp := &ateworkerpb.CheckpointWorkloadResponse{
 		SnapshotFiles:     rec.SnapshotFiles,
 		DataSnapshotFiles: rec.DataSnapshotFiles,
+		OnStateVolume:     rec.OnStateVolume,
 	}
 	if len(rec.RequiredCapabilities) > 0 {
 		resp.Capabilities = &ateworkerpb.SnapshotCapabilities{Required: rec.RequiredCapabilities}

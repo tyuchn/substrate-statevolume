@@ -22,6 +22,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/containerd/ttrpc"
 	"google.golang.org/grpc/codes"
@@ -51,13 +52,13 @@ func (s *AteWorkerService) watchContainer(ac *agentConn, a resources.ActorAttrib
 	ctx := context.Background()
 	stdout := kata.NewStdioReader(ctx, ac.AgentClient, containerID, containerID, false)
 	stderr := kata.NewStdioReader(ctx, ac.AgentClient, containerID, containerID, true)
-	s.watchStreams(&ac.logWG, stdout, stderr, ac, a, containerID, containerName)
+	s.watchStreams(&ac.logWG, stdout, stderr, ac, &ac.suppressExit, a, containerID, containerName)
 }
 
 // watchStreams forwards the container's two output streams, and logs the
 // container's exit after both end. The streams end when the container's
 // processes have closed them or exited. wg counts the two goroutines.
-func (s *AteWorkerService) watchStreams(wg *sync.WaitGroup, stdout, stderr io.Reader, agent processWaiter, a resources.ActorAttribution, containerID, containerName string) {
+func (s *AteWorkerService) watchStreams(wg *sync.WaitGroup, stdout, stderr io.Reader, agent processWaiter, suppressExit *atomic.Bool, a resources.ActorAttribution, containerID, containerName string) {
 	stderrEnded := make(chan struct{})
 	wg.Go(func() {
 		defer close(stderrEnded)
@@ -66,7 +67,7 @@ func (s *AteWorkerService) watchStreams(wg *sync.WaitGroup, stdout, stderr io.Re
 	wg.Go(func() {
 		s.actorLogger.WrapContainerLogs(stdout, a, containerName, ateattr.LogIostreamStdout)
 		<-stderrEnded
-		s.logContainerExit(agent, a, containerID, containerName)
+		s.logContainerExit(agent, suppressExit, a, containerID, containerName)
 	})
 }
 
@@ -74,11 +75,14 @@ func (s *AteWorkerService) watchStreams(wg *sync.WaitGroup, stdout, stderr io.Re
 // output ends: the guest agent drops the output that is still in the pipes
 // when a wait collects the exit, so a wait that is in progress at the exit
 // cuts the container's last lines.
-func (s *AteWorkerService) logContainerExit(agent processWaiter, a resources.ActorAttribution, containerID, containerName string) {
+func (s *AteWorkerService) logContainerExit(agent processWaiter, suppressExit *atomic.Bool, a resources.ActorAttribution, containerID, containerName string) {
 	// The agent keeps the exit status until a wait collects it, so this
 	// returns at once for a process that exited. It blocks for a container
 	// that closed its own stdout and stderr and still runs.
 	code, err := agent.WaitProcess(context.Background(), containerID, containerID)
+	if (suppressExit != nil && suppressExit.Load()) || s.shuttingDown.Load() {
+		return
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, ttrpc.ErrClosed):
@@ -94,10 +98,7 @@ func (s *AteWorkerService) logContainerExit(agent processWaiter, a resources.Act
 		return
 	}
 	// A wait that succeeds is an exit of the container itself. A suspend or a
-	// terminate sends no signal into the guest: it closes the connection,
-	// which fails the wait. Only the graceful shutdown stops the workloads.
-	if s.shuttingDown.Load() {
-		return
-	}
+	// terminate tears the VMM down without stopping containers inside the
+	// guest, except when shutting down a guest that mounts a state volume.
 	s.actorLogger.EmitContainerExit(a, actorlog.ContainerExit{Container: containerName, ExitCode: &code})
 }

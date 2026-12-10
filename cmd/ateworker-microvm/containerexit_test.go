@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -98,7 +99,7 @@ func TestLogContainerExit(t *testing.T) {
 		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
 			s, log := exitService()
 			agent := &fakeWaiter{code: code}
-			s.logContainerExit(agent, testActor, "ctr-id", "app")
+			s.logContainerExit(agent, nil, testActor, "ctr-id", "app")
 			// The agent keys a container's first process by the container id.
 			if agent.containerID != "ctr-id" || agent.execID != "ctr-id" {
 				t.Errorf("waited on container %q exec %q, want both ctr-id", agent.containerID, agent.execID)
@@ -135,12 +136,17 @@ func TestLogContainerExitIgnores(t *testing.T) {
 		{name: "exit collected by an earlier wait", err: wrapped(status.Error(codes.NotFound, "InvalidExecId"))},
 		{name: "wait failed", err: wrapped(status.Error(codes.Internal, "Failed to receive exit code")), wantWarning: true},
 		{name: "worker shutting down", shuttingDown: true},
+		{name: "guest shutting down", err: wrapped(errors.New("eof"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			warnings := captureWarnings(t)
 			s, log := exitService()
 			s.shuttingDown.Store(tc.shuttingDown)
-			s.logContainerExit(&fakeWaiter{code: 1, err: tc.err}, testActor, "ctr-id", "app")
+			var suppress atomic.Bool
+			if tc.name == "guest shutting down" {
+				suppress.Store(true)
+			}
+			s.logContainerExit(&fakeWaiter{code: 1, err: tc.err}, &suppress, testActor, "ctr-id", "app")
 			if got := log.String(); got != "" {
 				t.Errorf("actor log = %q, want no record", got)
 			}
@@ -162,7 +168,7 @@ func TestWatchStreams(t *testing.T) {
 		stdout, stdoutW := io.Pipe()
 		stderr, stderrW := io.Pipe()
 		var wg sync.WaitGroup
-		s.watchStreams(&wg, stdout, stderr, agent, testActor, "ctr-id", "app")
+		s.watchStreams(&wg, stdout, stderr, agent, nil, testActor, "ctr-id", "app")
 
 		go func() {
 			_, _ = io.WriteString(stdoutW, "last stdout line")
@@ -215,7 +221,7 @@ func TestLogContainerExitShutdownDuringWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, log := exitService()
 		agent := &blockingWaiter{release: make(chan struct{}), code: 143}
-		go s.logContainerExit(agent, testActor, "ctr-id", "app")
+		go s.logContainerExit(agent, nil, testActor, "ctr-id", "app")
 		synctest.Wait()
 		s.shuttingDown.Store(true)
 		close(agent.release)

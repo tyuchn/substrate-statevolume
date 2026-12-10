@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -50,8 +51,11 @@ type fakeStateVolumePlugin struct {
 	prepares []*statevolume.PrepareVolumeRequest
 	flushes  []*statevolume.FlushVolumeRequest
 	releases []*statevolume.ReleaseVolumeRequest
+	forms    []statevolume.VolumeForm
 	// attachment, if set, replaces the host directory PrepareVolume returns.
 	attachment *statevolume.VolumeAttachment
+	// prepareErr, if set, fails every PrepareVolume.
+	prepareErr error
 	// restorePoints is whether FlushVolume records the restore point it is
 	// asked for.
 	restorePoints bool
@@ -61,11 +65,20 @@ type fakeStateVolumePlugin struct {
 	releaseErr error
 }
 
+func (f *fakeStateVolumePlugin) GetCapabilities(_ context.Context, _ *statevolume.GetCapabilitiesRequest, _ ...grpc.CallOption) (*statevolume.GetCapabilitiesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &statevolume.GetCapabilitiesResponse{SupportedForms: slices.Clone(f.forms)}, nil
+}
+
 func (f *fakeStateVolumePlugin) PrepareVolume(_ context.Context, req *statevolume.PrepareVolumeRequest, _ ...grpc.CallOption) (*statevolume.PrepareVolumeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "Prepare")
 	f.prepares = append(f.prepares, req)
+	if f.prepareErr != nil {
+		return nil, f.prepareErr
+	}
 	att := f.attachment
 	if att == nil {
 		att = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: testVolumePath}
@@ -119,18 +132,23 @@ func testStateVolume() *ateletpb.StateVolume {
 // newStateVolumeActor is runStateVolumeActor before the actor runs.
 func newStateVolumeActor(t *testing.T, restorePoints bool) *stateVolumeActor {
 	t.Helper()
-	a := &stateVolumeActor{pluginActor: newPluginActor(t), plugin: &fakeStateVolumePlugin{restorePoints: restorePoints}}
+	a := &stateVolumeActor{
+		pluginActor: newPluginActor(t),
+		plugin: &fakeStateVolumePlugin{
+			restorePoints: restorePoints,
+			forms: []statevolume.VolumeForm{
+				statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK,
+				statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
+				statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
+				statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV,
+			},
+		},
+	}
 	a.rec.SandboxClass = "microvm"
 	advertiseRuntime(t, a.s, a.rec)
 	a.s.stateVolumes = &stateVolumeNode{
 		client: a.plugin,
-		forms: []statevolume.VolumeForm{
-			statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK,
-			statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
-			statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
-			statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV,
-		},
-		jwts: testWorkerActorJWTs(),
+		jwts:   testWorkerActorJWTs(),
 	}
 	store := &trackerStore{s: a.s}
 	a.s.snapshots = snapshottracker.New(t.Context(), store, clock.RealClock{}, snapshottracker.WithRelease(store.ReleaseStateVolume))
@@ -241,7 +259,7 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 	}, {
 		name: "the driver has none of the forms the sandbox class accepts",
 		mutate: func(a *stateVolumeActor) {
-			a.s.stateVolumes.forms = []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV}
+			a.plugin.forms = []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV}
 		},
 		want: codes.FailedPrecondition,
 	}, {
@@ -260,6 +278,18 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 		name: "the driver returns a path workers cannot reach",
 		mutate: func(a *stateVolumeActor) {
 			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: "/mnt/elsewhere"}
+		},
+		want: codes.Internal,
+	}, {
+		name: "the driver returns an uncleaned path",
+		mutate: func(a *stateVolumeActor) {
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: testVolumePath + "/../mnt"}
+		},
+		want: codes.Internal,
+	}, {
+		name: "the driver returns a path with a comma",
+		mutate: func(a *stateVolumeActor) {
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: testVolumePath + ",dirty"}
 		},
 		want: codes.Internal,
 	}}
@@ -321,8 +351,8 @@ func TestCheckpointFlushesStateVolume(t *testing.T) {
 			if !rec.OnStateVolume {
 				t.Errorf("manifest does not record that the snapshot was taken with the state volume")
 			}
-			if rec.StateVolumeRestorePoint != tc.wantRestorePoint {
-				t.Errorf("manifest restore point = %q, want %q", rec.StateVolumeRestorePoint, tc.wantRestorePoint)
+			if rec.HasStateVolumeRestorePoint != (tc.wantRestorePoint != "") {
+				t.Errorf("manifest has restore point = %t, want %t", rec.HasStateVolumeRestorePoint, tc.wantRestorePoint != "")
 			}
 			// The actor stays on this node with its local snapshot, so its
 			// volume stays prepared.
@@ -334,15 +364,73 @@ func TestCheckpointFlushesStateVolume(t *testing.T) {
 }
 
 // A snapshot whose volume is not durable must not commit: restoring it would
-// pair it with whatever the volume holds by then.
+// pair it with whatever the volume holds by then. Because the worker has already
+// stopped the workload, even an Unavailable flush fails as Internal, and a
+// retried Checkpoint reuses the stopped worker's files and flushes again.
 func TestCheckpointFailsWhenFlushFails(t *testing.T) {
 	a := runStateVolumeActor(t, true)
-	a.plugin.flushErr = status.Error(codes.Internal, "disk full")
-	if _, err := a.checkpoint(t, a.snapshot("pause-snap-1", 1), ateletpb.UploadMode_UPLOAD_MODE_DEFERRED); err == nil {
-		t.Fatal("Checkpoint succeeded although the flush failed")
+	a.plugin.flushErr = status.Error(codes.Unavailable, "plugin restarted")
+	if _, err := a.checkpoint(t, a.snapshot("pause-snap-1", 1), ateletpb.UploadMode_UPLOAD_MODE_DEFERRED); apierror.Code(err) != codes.Internal {
+		t.Fatalf("Checkpoint = %v (code %v), want Internal", err, apierror.Code(err))
 	}
 	if st := a.s.snapshots.State(pluginActorUID); st.GetLatestLocal() != nil {
 		t.Errorf("latest_local = %v, want no snapshot committed", st.GetLatestLocal())
+	}
+
+	checkpointDir := ateletpath.CheckpointStateDir(pluginActorUID)
+	if err := os.WriteFile(filepath.Join(checkpointDir, "state-volume"), []byte("rootfs-upper\ndurable-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reused := &ateworkerpb.CheckpointWorkloadResponse{
+		SnapshotFiles:     []string{"state-volume"},
+		DataSnapshotFiles: []string{"state-volume"},
+		OnStateVolume:     true,
+	}
+	a.worker.setStoppedBy(reused)
+	a.plugin.flushErr = nil
+	snap := a.snapshot("pause-snap-1", 1)
+	snap.Fidelity = ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
+	if _, err := a.checkpoint(t, snap, ateletpb.UploadMode_UPLOAD_MODE_DEFERRED); err != nil {
+		t.Fatalf("Checkpoint retry: %v", err)
+	}
+	rec, err := readLocalSnapshot(ateletpath.LocalSnapshotDir(pluginActorUID, "pause-snap-1"), a.s.bootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.OnStateVolume || !rec.HasStateVolumeRestorePoint {
+		t.Errorf("manifest = %+v, want OnStateVolume and HasStateVolumeRestorePoint", rec)
+	}
+}
+
+// A retried Run stops the previous attempt's worker before asking the plugin to
+// discard the volume, and a failed re-prepare keeps the prior attachment.
+func TestRetriedRunStopsWorkerAndPreservesRecord(t *testing.T) {
+	a := runStateVolumeActor(t, true)
+	var terminatedBeforePrepare bool
+	a.worker.onTerminate = func() error {
+		terminatedBeforePrepare = len(a.plugin.prepares) == 1
+		return nil
+	}
+	a.plugin.prepareErr = status.Error(codes.Unavailable, "busy")
+	req := a.runRequest(t)
+	req.StateVolume = testStateVolume()
+	if _, err := a.s.Run(t.Context(), req); err == nil {
+		t.Fatal("Run succeeded although PrepareVolume failed")
+	}
+	if a.worker.terminations.Load() == 0 {
+		t.Error("the previous worker was not terminated before PrepareVolume")
+	}
+	if !terminatedBeforePrepare {
+		t.Errorf("TerminateWorkload did not run before PrepareVolume(discard)")
+	}
+	rec, err := readStateVolumeRecord(pluginActorUID)
+	if err != nil || rec == nil || rec.Attachment == nil {
+		t.Fatalf("state volume record after failed re-prepare = %+v, %v; want prior attachment kept", rec, err)
+	}
+
+	a.plugin.prepareErr = nil
+	if _, err := a.s.Run(t.Context(), req); err != nil {
+		t.Fatalf("retried Run: %v", err)
 	}
 }
 

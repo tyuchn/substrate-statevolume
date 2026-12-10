@@ -205,7 +205,14 @@ func (t *Tracker) prunePreRebootLocalLocked(a *actorSnapshots) {
 	// delete every local snapshot except a LatestLocal from this boot.
 	var pruneErr error
 	if localPreReboot && !a.Started {
-		pruneErr = actordirs.RemoveActorFilesExceptState(a.actorUID)
+		if t.release != nil {
+			releaseCtx, cancel := context.WithTimeout(t.ctx, releaseStateVolumeTimeout)
+			pruneErr = t.release(releaseCtx, a.actorUID)
+			cancel()
+		}
+		if pruneErr == nil {
+			pruneErr = actordirs.RemoveActorFilesExceptState(a.actorUID)
+		}
 	} else {
 		var keep []string
 		if a.LatestLocal != nil && !localPreReboot {

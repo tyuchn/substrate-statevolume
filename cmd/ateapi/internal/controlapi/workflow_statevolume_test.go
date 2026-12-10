@@ -323,3 +323,56 @@ func TestTagActorSnapshot_RejectsStateVolume(t *testing.T) {
 		t.Fatalf("TagActorSnapshot error = %v (code %v), want code %v", err, code, codes.FailedPrecondition)
 	}
 }
+
+// Revert cannot reset an actor's state volume to an earlier durable snapshot
+// yet, so reverting an actor with a state volume fails before discarding it.
+func TestRevertActor_RejectsStateVolume(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	seedSubstrateTemplate(t, ctx, persistence, "sub-tmpl")
+	w, _ := newWireCaptureWorkflow(t, persistence)
+	actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
+	seedWorkflowActor(t, ctx, persistence, actorRef, "team-a", "sub-tmpl", ateapi.ActorState_ACTOR_STATE_CRASHED, func(a *ateapi.Actor) {
+		a.Status.StateVolume = &ateapi.ActorStateVolume{VolumeHandle: "vol-1"}
+	})
+
+	if _, err := w.RevertActor(ctx, actorRef, store.Precondition{}); apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("RevertActor error = %v (code %v), want code %v", err, apierror.Code(err), codes.FailedPrecondition)
+	}
+}
+
+// Cloning an actor from a tag is rejected when the template asks for a state
+// volume.
+func TestCreateActor_RejectsSourceTagWithStateVolume(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	storetest.MustCreateAtespace(t, ctx, persistence, "team-a")
+	gates := stateVolumeGates(t)
+	svc := &RPCService{gates: gates, impl: newServiceImpl(persistence, gates)}
+	if _, err := persistence.CreateActorTemplate(ctx, &ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "sv-tmpl"},
+		SnapshotConfig: &ateapi.SnapshotConfig{
+			StorageLocation:      testStorageLocation,
+			GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED},
+			StateVolume:          &ateapi.StateVolumeConfig{CapacityBytes: 1 << 30},
+		},
+	}); err != nil {
+		t.Fatalf("CreateActorTemplate: %v", err)
+	}
+	if _, err := persistence.CreateTag(ctx, &ateapi.Tag{
+		Metadata:    &ateapi.ResourceMetadata{Atespace: "team-a", Name: "v1"},
+		SourceActor: &ateapi.ObjectRef{Atespace: "team-a", Name: "other"},
+		Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
+	}); err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+
+	_, err := svc.impl.CreateActor(ctx, &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: "team-a", Name: "cloned"},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: "team-a", Name: "sv-tmpl"},
+		SourceTag:     &ateapi.ObjectRef{Atespace: "team-a", Name: "v1"},
+	})
+	if code := apierror.Code(err); code != codes.FailedPrecondition {
+		t.Fatalf("CreateActor error = %v (code %v), want code %v", err, code, codes.FailedPrecondition)
+	}
+}

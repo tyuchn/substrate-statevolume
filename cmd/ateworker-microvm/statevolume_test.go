@@ -18,14 +18,22 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
+	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/child"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
+	"go.ate.dev/substrate/internal/actorlock"
+	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"google.golang.org/grpc/codes"
@@ -72,6 +80,7 @@ func TestResolveActorStorage(t *testing.T) {
 		name:   "a host directory holds both",
 		volume: hostDirVolume("/var/lib/ate/state-volumes/a/mnt"),
 		want: actorStorage{
+			volumeRoot:      "/var/lib/ate/state-volumes/a/mnt",
 			upperDir:        "/var/lib/ate/state-volumes/a/mnt/rootfs-upper",
 			durableDir:      "/var/lib/ate/state-volumes/a/mnt/durable-dir",
 			upperOnVolume:   true,
@@ -211,23 +220,26 @@ func TestPrepareVolumeDirs(t *testing.T) {
 		}
 	})
 
-	// The guest can replace a volume directory with a symlink. Following it
-	// would let the next activation serve, or chmod, a directory outside the
-	// volume.
-	t.Run("rejects a volume directory replaced by a symlink", func(t *testing.T) {
-		st := newStorage(t)
-		victim := t.TempDir()
-		if err := os.MkdirAll(st.durableDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(victim, filepath.Join(st.durableDir, "data")); err != nil {
-			t.Fatal(err)
-		}
-		if err := st.prepareVolumeDirs([]string{"data"}, false); err == nil {
-			t.Fatal("prepareVolumeDirs accepted a symlink as a durable-dir volume")
-		}
-		if info, _ := os.Stat(victim); info.Mode().Perm() == 0o777 {
-			t.Errorf("the symlink's target was chmodded")
+	// A symlink at any level of the volume must not escape outside it.
+	t.Run("rejects symlinks inside the volume", func(t *testing.T) {
+		for _, link := range []string{"durable-dir/data", "durable-dir", "rootfs-upper"} {
+			t.Run(link, func(t *testing.T) {
+				st := newStorage(t)
+				victim := t.TempDir()
+				target := filepath.Join(st.volumeRoot, link)
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.prepareVolumeDirs([]string{"data"}, false); err == nil {
+					t.Fatalf("prepareVolumeDirs accepted symlink %q", link)
+				}
+				if info, _ := os.Stat(victim); info.Mode().Perm() == 0o777 {
+					t.Errorf("the symlink's target was chmodded")
+				}
+			})
 		}
 	})
 
@@ -262,23 +274,28 @@ func TestPrepareVolumeDirs(t *testing.T) {
 // The marker lists what the volume holds, so a restore knows which archives
 // the snapshot left out.
 func TestStateVolumeMarker(t *testing.T) {
+	memory := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	rootfs := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
 	tests := []struct {
-		name    string
-		storage actorStorage
-		want    volumeContents
+		name     string
+		storage  actorStorage
+		fidelity ateworkerpb.SnapshotFidelity
+		want     volumeContents
 	}{
-		{name: "a host directory holds both", storage: actorStorage{upperOnVolume: true, durableOnVolume: true}, want: volumeContents{upper: true, durable: true}},
-		{name: "an image holds the durable-dir volumes", storage: actorStorage{durableOnVolume: true, guest: &guestVolume{}}, want: volumeContents{durable: true}},
+		{name: "a host directory holds both", storage: actorStorage{upperOnVolume: true, durableOnVolume: true}, fidelity: memory, want: volumeContents{upper: true, durable: true}},
+		{name: "an image at ROOTFS is synced", storage: actorStorage{durableOnVolume: true, guest: &guestVolume{}}, fidelity: rootfs, want: volumeContents{durable: true}},
+		{name: "an image at MEMORY is unsynced", storage: actorStorage{durableOnVolume: true, guest: &guestVolume{}}, fidelity: memory, want: volumeContents{durable: true, unsynced: true}},
 		{
-			name:    "a disk holds both, and the marker names the directory of the uppers",
-			storage: actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}, upperLineage: "activation-1"},
-			want:    volumeContents{upper: true, durable: true, upperLineage: "activation-1"},
+			name:     "a disk at ROOTFS holds both, and names the directory of the uppers",
+			storage:  actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}, upperLineage: "activation-1"},
+			fidelity: rootfs,
+			want:     volumeContents{upper: true, durable: true, upperLineage: "activation-1"},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			name, err := writeStateVolumeMarker(dir, tc.storage)
+			name, err := writeStateVolumeMarker(dir, tc.storage, tc.fidelity)
 			if err != nil {
 				t.Fatalf("writeStateVolumeMarker: %v", err)
 			}
@@ -299,7 +316,7 @@ func TestStateVolumeMarker(t *testing.T) {
 	// their directory.
 	t.Run("a disk whose directory of uppers is unknown", func(t *testing.T) {
 		st := actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}}
-		if _, err := writeStateVolumeMarker(t.TempDir(), st); err == nil {
+		if _, err := writeStateVolumeMarker(t.TempDir(), st, rootfs); err == nil {
 			t.Error("writeStateVolumeMarker wrote a marker without the directory of the uppers")
 		}
 	})
@@ -325,9 +342,10 @@ func TestStateVolumeMarker(t *testing.T) {
 }
 
 func TestRestoresFromVolume(t *testing.T) {
-	markerDir := func(st actorStorage) string {
+	memory, rootfs, volumes := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES
+	markerDir := func(st actorStorage, f ateworkerpb.SnapshotFidelity) string {
 		dir := t.TempDir()
-		if _, err := writeStateVolumeMarker(dir, st); err != nil {
+		if _, err := writeStateVolumeMarker(dir, st, f); err != nil {
 			t.Fatal(err)
 		}
 		return dir
@@ -335,9 +353,12 @@ func TestRestoresFromVolume(t *testing.T) {
 	hostDir := actorStorage{upperOnVolume: true, durableOnVolume: true}
 	image := actorStorage{durableOnVolume: true, guest: &guestVolume{}}
 	disk := actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}, upperLineage: "activation-1"}
-	both, durableOnly, archives := markerDir(hostDir), markerDir(image), t.TempDir()
-	onDisk := markerDir(disk)
-	memory, volumes := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES
+	both := markerDir(hostDir, memory)
+	durableOnly := markerDir(image, rootfs)
+	unsyncedImage := markerDir(image, memory)
+	onDisk := markerDir(disk, rootfs)
+	unsyncedDisk := markerDir(disk, memory)
+	archives := t.TempDir()
 
 	tests := []struct {
 		name    string
@@ -352,9 +373,12 @@ func TestRestoresFromVolume(t *testing.T) {
 		{name: "archives are extracted into a host directory", storage: hostDir, dir: archives},
 		{name: "a host directory takes the rootfs changes an image snapshot archived", storage: hostDir, dir: durableOnly, want: volumeContents{durable: true}},
 		{name: "an image keeps the durable-dir volumes", storage: image, dir: durableOnly, want: volumeContents{durable: true}},
+		{name: "an unsynced image snapshot restores at MEMORY", storage: image, dir: unsyncedImage, want: volumeContents{durable: true, unsynced: true}},
+		{name: "an unsynced image snapshot cannot restore below MEMORY", storage: image, dir: unsyncedImage, fidelity: rootfs, wantCode: codes.FailedPrecondition},
 		{name: "archives cannot be extracted into an image", storage: image, dir: archives, wantCode: codes.FailedPrecondition},
 		{name: "an image does not hold the rootfs changes a snapshot left on a volume", storage: image, dir: both, wantCode: codes.FailedPrecondition},
 		{name: "a disk keeps both", storage: disk, dir: onDisk, want: volumeContents{upper: true, durable: true, upperLineage: "activation-1"}},
+		{name: "an unsynced disk snapshot cannot restore below MEMORY", storage: disk, dir: unsyncedDisk, fidelity: volumes, wantCode: codes.FailedPrecondition},
 		{name: "archived rootfs changes cannot be extracted into a disk", storage: disk, dir: durableOnly, wantCode: codes.FailedPrecondition},
 		{name: "a disk needs no rootfs changes below ROOTFS fidelity", storage: disk, dir: durableOnly, fidelity: volumes, want: volumeContents{durable: true}},
 		{name: "archives cannot be extracted into a disk", storage: disk, dir: archives, fidelity: volumes, wantCode: codes.FailedPrecondition},
@@ -390,23 +414,34 @@ func TestGuestStateVolume(t *testing.T) {
 	wantDirs := append([]kata.GuestDir{{Path: "durable-dir", Mode: 0o755}}, durableDirs...)
 	// A disk also holds the rootfs uppers, which only root may read.
 	wantDiskDirs := append([]kata.GuestDir{{Path: "durable-dir", Mode: 0o755}, {Path: "rootfs-upper", Mode: 0o700}}, durableDirs...)
+	// Warm restores leave existing directory permissions intact (Mode 0).
+	keepDirs := []kata.GuestDir{{Path: "durable-dir"}, {Path: "durable-dir/cache"}, {Path: "durable-dir/data"}}
 	tests := []struct {
 		name   string
 		volume *ateworkerpb.StateVolume
+		fresh  bool
 		want   *kata.GuestStateVolume
 		// wantVM holds the devices the volume adds to the VM, and wantJSON
 		// is how cloud-hypervisor reads them.
 		wantVM   ch.VmConfig
 		wantJSON string
 	}{{
-		name:     "image",
+		name:     "image on cold boot",
 		volume:   imageVolume("/var/lib/ate/state-volumes/a/data.img"),
+		fresh:    true,
 		want:     &kata.GuestStateVolume{Device: "/dev/pmem1", Pmem: true, Fstype: "ext4", Options: []string{"dax", "noatime"}, Dirs: wantDirs},
+		wantVM:   ch.VmConfig{Pmem: []ch.PmemConfig{{ID: stateVolumeDeviceID, File: "/var/lib/ate/state-volumes/a/data.img"}}},
+		wantJSON: `"pmem":[{"id":"state-volume","file":"/var/lib/ate/state-volumes/a/data.img"}]`,
+	}, {
+		name:     "image on warm restore preserves modes",
+		volume:   imageVolume("/var/lib/ate/state-volumes/a/data.img"),
+		want:     &kata.GuestStateVolume{Device: "/dev/pmem1", Pmem: true, Fstype: "ext4", Options: []string{"dax", "noatime"}, Dirs: keepDirs},
 		wantVM:   ch.VmConfig{Pmem: []ch.PmemConfig{{ID: stateVolumeDeviceID, File: "/var/lib/ate/state-volumes/a/data.img"}}},
 		wantJSON: `"pmem":[{"id":"state-volume","file":"/var/lib/ate/state-volumes/a/data.img"}]`,
 	}, {
 		name:     "vhost-user-blk",
 		volume:   vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"),
+		fresh:    true,
 		want:     &kata.GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"subvol=live"}, Dirs: wantDiskDirs},
 		wantVM:   ch.VmConfig{Disks: []ch.DiskConfig{{ID: stateVolumeDeviceID, VhostUser: true, VhostSocket: "/var/lib/ate/state-volumes/a/vhost.sock", NumQueues: 1, QueueSize: 128}}},
 		wantJSON: `"disks":[{"id":"state-volume","vhost_user":true,"vhost_socket":"/var/lib/ate/state-volumes/a/vhost.sock","num_queues":1,"queue_size":128}]`,
@@ -417,7 +452,7 @@ func TestGuestStateVolume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(tc.want, st.guestStateVolume([]string{"cache", "data"})); diff != "" {
+			if diff := cmp.Diff(tc.want, st.guestStateVolume([]string{"cache", "data"}, tc.fresh)); diff != "" {
 				t.Errorf("guestStateVolume (-want +got):\n%s", diff)
 			}
 			if got, want := st.guestDurableDir(), "/run/kata-containers/sandbox/state-volume/durable-dir"; got != want {
@@ -439,7 +474,7 @@ func TestGuestStateVolume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v := st.guestStateVolume([]string{"data"}); v != nil {
+		if v := st.guestStateVolume([]string{"data"}, true); v != nil {
 			t.Errorf("guestStateVolume = %+v, want none", v)
 		}
 		if got := st.guestDurableDir(); got != "" {
@@ -540,4 +575,232 @@ func TestCleanupFailedRestoreKeepsUpperOnVolume(t *testing.T) {
 	if _, err := os.Stat(file); err != nil {
 		t.Errorf("rootfs upper on the volume after cleanup: %v", err)
 	}
+}
+
+// serveFakePauseVMM answers vmm.ping and vm.pause, so CheckpointWorkload can
+// exercise archiving, marker writing and teardown for each form.
+func serveFakePauseVMM(t *testing.T) string {
+	t.Helper()
+	sock := shortSocketPath(t)
+	lis, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/vmm.ping":
+			_, _ = io.WriteString(w, `{"version":"53.0.0"}`)
+		case "/api/v1/vm.pause":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() { srv.Close() })
+	return sock
+}
+
+func TestCheckpointWorkload_StateVolumes(t *testing.T) {
+	base := t.TempDir()
+	volumeDir := filepath.Join(base, "state-vol")
+	const validBase = "/var/lib/ate/state-volumes/test"
+	imagePath := validBase + "/data.img"
+	vhostSock := validBase + "/vhost.sock"
+
+	makeService := func(t *testing.T, storage actorStorage, exitZero bool) (*AteWorkerService, *ateworkerpb.ActorDirs) {
+		t.Helper()
+		actorRoot := filepath.Join(base, strings.ReplaceAll(t.Name(), "/", "_"))
+		dirs := &ateworkerpb.ActorDirs{
+			RootDir:                   actorRoot,
+			OciBundleDir:              filepath.Join(actorRoot, "bundle"),
+			CheckpointDir:             filepath.Join(actorRoot, "checkpoint"),
+			RestoreDir:                filepath.Join(actorRoot, "restore"),
+			DurableDirVolumeMountsDir: filepath.Join(actorRoot, "durable"),
+			SystemInfoVolumeRootsDir:  filepath.Join(actorRoot, "sysinfo"),
+			ExternalVolumeMountsDir:   filepath.Join(actorRoot, "volumes"),
+			SandboxAssetsDir:          filepath.Join(actorRoot, "assets"),
+		}
+		// Seed a container upper dir so tarRootfsUpper succeeds when active,
+		// and a durable dir so tarDurableVolumes would run if not skipped.
+		upperFS, _ := kata.UpperWorkDirs(rootfsUpperDir(dirs), "app")
+		if err := os.MkdirAll(upperFS, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(upperFS, "upper.txt"), []byte("u"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirs.DurableDirVolumeMountsDir, "data"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if storage.volumeRoot != "" {
+			volUpper, _ := kata.UpperWorkDirs(storage.upperDir, "app")
+			if err := os.MkdirAll(volUpper, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(volUpper, "vol.txt"), []byte("v"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var ra *runningActor
+		if exitZero {
+			pipeR, pipeW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-c", "cat >/dev/null")
+			cmd.Stdin = pipeR
+			chProc, err := child.Start(cmd)
+			_ = pipeR.Close()
+			if err != nil {
+				_ = pipeW.Close()
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = pipeW.Close()
+				chProc.Stop()
+			})
+			agent, _ := agentRecordingDestroy(t, func() { _ = pipeW.Close() })
+			ra = &runningActor{chProc: chProc, guestAgent: agent, storage: storage, apiSocket: serveFakePauseVMM(t)}
+		} else {
+			ra = liveVM(t)
+			ra.storage = storage
+			ra.apiSocket = serveFakePauseVMM(t)
+		}
+
+		s := &AteWorkerService{
+			locks:       actorlock.New(),
+			inFlight:    actorlock.NewInFlight(),
+			actors:      map[string]*hostedActor{testActor.UID: {attribution: testActor, usage: testActivation()}},
+			tunnel:      testTunnel(t),
+			actorLogger: actorlog.NewActorLogger(io.Discard, false),
+			bootID:      "boot-1",
+		}
+		s.setRunningVM(testActor.UID, ra)
+		return s, dirs
+	}
+
+	t.Run("HOST_DIR ROOTFS skips both tars and keeps volume upper", func(t *testing.T) {
+		vol := hostDirVolume(volumeDir)
+		storage, err := resolveActorStorage(&ateworkerpb.ActorDirs{}, vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, dirs := makeService(t, storage, false)
+		spec := &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{
+			Name:                   "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+		}}}
+		resp, err := s.CheckpointWorkload(t.Context(), &ateworkerpb.CheckpointWorkloadRequest{
+			Atespace:    testActor.Ref.Atespace,
+			ActorName:   testActor.Ref.Name,
+			ActorUid:    testActor.UID,
+			Spec:        spec,
+			ActorDirs:   dirs,
+			Fidelity:    ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+			StateVolume: hostDirVolume(validBase + "/mnt"),
+		})
+		if err != nil {
+			t.Fatalf("CheckpointWorkload: %v", err)
+		}
+		if !resp.GetOnStateVolume() {
+			t.Error("OnStateVolume = false, want true")
+		}
+		if diff := cmp.Diff([]string{stateVolumeMarkerFile}, resp.GetSnapshotFiles()); diff != "" {
+			t.Errorf("SnapshotFiles (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{stateVolumeMarkerFile}, resp.GetDataSnapshotFiles()); diff != "" {
+			t.Errorf("DataSnapshotFiles (-want +got):\n%s", diff)
+		}
+		if _, err := os.Stat(filepath.Join(storage.upperDir, "app", "fs", "vol.txt")); err != nil {
+			t.Errorf("teardown removed upper on state volume: %v", err)
+		}
+	})
+
+	t.Run("RAW_IMAGE ROOTFS tars rootfs upper, skips durable tar, shuts guest down, deletes host upper", func(t *testing.T) {
+		vol := imageVolume(imagePath)
+		s, dirs := makeService(t, actorStorage{}, true)
+		storage, err := resolveActorStorage(dirs, vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.runningVM(testActor.UID).storage = storage
+		spec := &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{
+			Name:                   "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+		}}}
+		resp, err := s.CheckpointWorkload(t.Context(), &ateworkerpb.CheckpointWorkloadRequest{
+			Atespace:    testActor.Ref.Atespace,
+			ActorName:   testActor.Ref.Name,
+			ActorUid:    testActor.UID,
+			Spec:        spec,
+			ActorDirs:   dirs,
+			Fidelity:    ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+			StateVolume: hostDirVolume(validBase + "/mnt"),
+		})
+		if err != nil {
+			t.Fatalf("CheckpointWorkload: %v", err)
+		}
+		if !resp.GetOnStateVolume() {
+			t.Error("OnStateVolume = false, want true")
+		}
+		if !slices.Contains(resp.GetSnapshotFiles(), "rootfs-upper-app.tar") {
+			t.Errorf("SnapshotFiles = %v, want rootfs-upper-app.tar", resp.GetSnapshotFiles())
+		}
+		if slices.Contains(resp.GetSnapshotFiles(), "durable-dir-data.tar") {
+			t.Errorf("SnapshotFiles = %v, unexpected durable-dir-data.tar", resp.GetSnapshotFiles())
+		}
+		if _, err := os.Stat(storage.upperDir); !os.IsNotExist(err) {
+			t.Errorf("host rootfs upper = %v, want removed after teardown", err)
+		}
+		gotContents, err := readStateVolumeMarker(dirs.CheckpointDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(volumeContents{durable: true}, gotContents, cmp.AllowUnexported(volumeContents{})); diff != "" {
+			t.Errorf("marker contents (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("VHOST_USER_BLK ROOTFS writes lineage marker and skips both tars", func(t *testing.T) {
+		vol := vhostVolume(vhostSock)
+		s, dirs := makeService(t, actorStorage{}, true)
+		storage, err := resolveActorStorage(dirs, vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storage, err = storage.withUpperLineage("act-42", volumeContents{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.runningVM(testActor.UID).storage = storage
+		spec := &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{
+			Name:                   "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+		}}}
+		// Request does not carry the lineage; worker must take storage from ra.storage.
+		resp, err := s.CheckpointWorkload(t.Context(), &ateworkerpb.CheckpointWorkloadRequest{
+			Atespace:    testActor.Ref.Atespace,
+			ActorName:   testActor.Ref.Name,
+			ActorUid:    testActor.UID,
+			Spec:        spec,
+			ActorDirs:   dirs,
+			Fidelity:    ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+			StateVolume: hostDirVolume(validBase + "/mnt"),
+		})
+		if err != nil {
+			t.Fatalf("CheckpointWorkload: %v", err)
+		}
+		if diff := cmp.Diff([]string{stateVolumeMarkerFile}, resp.GetSnapshotFiles()); diff != "" {
+			t.Errorf("SnapshotFiles (-want +got):\n%s", diff)
+		}
+		gotContents, err := readStateVolumeMarker(dirs.CheckpointDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(volumeContents{upper: true, durable: true, upperLineage: "act-42"}, gotContents, cmp.AllowUnexported(volumeContents{})); diff != "" {
+			t.Errorf("marker contents (-want +got):\n%s", diff)
+		}
+	})
 }

@@ -373,19 +373,42 @@ func agentRecordingDestroy(t *testing.T, onDestroy func()) (*agentConn, *atomic.
 // The VMM exits when the guest powers off. The shutdown waits for that, and
 // marks the exit as expected so it is not reported as a crash.
 func TestShutDownGuest(t *testing.T) {
-	t.Run("waits for the VMM to exit", func(t *testing.T) {
-		ra := liveVM(t)
-		ra.guestAgent, _ = agentRecordingDestroy(t, func() { go ra.chProc.Stop() })
+	t.Run("waits for the VMM to exit cleanly", func(t *testing.T) {
+		pipeR, pipeW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", "cat >/dev/null")
+		cmd.Stdin = pipeR
+		chProc, err := child.Start(cmd)
+		_ = pipeR.Close()
+		if err != nil {
+			_ = pipeW.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = pipeW.Close()
+			chProc.Stop()
+		})
+
+		ra := &runningActor{chProc: chProc}
+		ra.guestAgent, _ = agentRecordingDestroy(t, func() { _ = pipeW.Close() })
 		if err := (&AteWorkerService{}).shutDownGuest(t.Context(), ra); err != nil {
 			t.Fatalf("shutDownGuest: %v", err)
 		}
-		select {
-		case <-ra.chProc.Done():
-		default:
-			t.Error("shutDownGuest returned before the VMM exited")
-		}
 		if !ra.stopping.Load() {
 			t.Error("the VMM's exit would be reported as a crash")
+		}
+		if !ra.guestAgent.suppressExit.Load() {
+			t.Error("container exit would be logged on guest shutdown")
+		}
+	})
+
+	t.Run("a VMM that crashes during shutdown is an error", func(t *testing.T) {
+		ra := liveVM(t)
+		ra.guestAgent, _ = agentRecordingDestroy(t, func() { go ra.chProc.Stop() })
+		if err := (&AteWorkerService{}).shutDownGuest(t.Context(), ra); err == nil {
+			t.Fatal("shutDownGuest succeeded when the VMM was killed")
 		}
 	})
 
@@ -400,6 +423,9 @@ func TestShutDownGuest(t *testing.T) {
 		}
 		if calls.Load() != 1 {
 			t.Errorf("DestroySandbox calls = %d, want 1", calls.Load())
+		}
+		if ra.stopping.Load() || ra.guestAgent.suppressExit.Load() {
+			t.Error("stopping stayed set after a timed-out shutdown")
 		}
 	})
 

@@ -51,7 +51,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
@@ -77,6 +76,11 @@ const (
 	// stateVolumeDeviceID names the VM device that carries a state volume
 	// the guest mounts.
 	stateVolumeDeviceID = "state-volume"
+
+	// volumeGuestUnsynced marks a snapshot taken on a paused guest that holds
+	// a state volume mounted: the guest's dirty pages were not synced to the
+	// volume, so a restore must resume the guest's memory too.
+	volumeGuestUnsynced = "unsynced"
 )
 
 // actorStorage is where an actor's rootfs uppers and durable-dir volumes are.
@@ -92,6 +96,9 @@ type actorStorage struct {
 	// durableDir is the host directory that holds one directory per
 	// durable-dir volume. Empty when the guest mounts them from guest.
 	durableDir string
+	// volumeRoot is the host directory PrepareVolume returned for a HOST_DIR
+	// volume, used to open subdirectories without following symlinks.
+	volumeRoot string
 	// upperOnVolume and durableOnVolume are whether the actor's state volume
 	// holds the rootfs uppers and the durable-dir volumes.
 	upperOnVolume   bool
@@ -126,6 +133,7 @@ func resolveActorStorage(actorDirs *ateworkerpb.ActorDirs, volume *ateworkerpb.S
 	switch volume.GetForm() {
 	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR:
 		return actorStorage{
+			volumeRoot:      volume.GetPath(),
 			upperDir:        filepath.Join(volume.GetPath(), volumeRootfsUpper),
 			durableDir:      filepath.Join(volume.GetPath(), volumeDurableDir),
 			upperOnVolume:   true,
@@ -230,16 +238,22 @@ func (st actorStorage) withUpperLineage(activationUID string, kept volumeContent
 }
 
 // guestStateVolume returns the state volume as the kata agent mounts it, with
-// a directory for each durable-dir volume. It returns nil when the guest
-// mounts no state volume.
-func (st actorStorage) guestStateVolume(volumes []string) *kata.GuestStateVolume {
+// a directory for each durable-dir volume. With fresh set, new volume
+// directories get mode 0777 as atelet creates them; existing directories keep
+// their permissions when fresh is false because kata-agent reapplies any
+// non-zero mode. It returns nil when the guest mounts no state volume.
+func (st actorStorage) guestStateVolume(volumes []string, fresh bool) *kata.GuestStateVolume {
 	if st.guest == nil {
 		return nil
+	}
+	var rootMode, volMode fs.FileMode
+	if fresh {
+		rootMode, volMode = 0o755, 0o777
 	}
 	v := &kata.GuestStateVolume{
 		Fstype:  st.guest.fstype,
 		Options: st.guest.mountOptions,
-		Dirs:    []kata.GuestDir{{Path: volumeDurableDir, Mode: 0o755}},
+		Dirs:    []kata.GuestDir{{Path: volumeDurableDir, Mode: rootMode}},
 	}
 	if st.guestUpper() {
 		// Only root reads the uppers and work directories, as on the host.
@@ -254,8 +268,7 @@ func (st actorStorage) guestStateVolume(volumes []string) *kata.GuestStateVolume
 		v.Device = "/dev/vda"
 	}
 	for _, vol := range volumes {
-		// 0777 as atelet creates one on the host.
-		v.Dirs = append(v.Dirs, kata.GuestDir{Path: path.Join(volumeDurableDir, vol), Mode: 0o777})
+		v.Dirs = append(v.Dirs, kata.GuestDir{Path: path.Join(volumeDurableDir, vol), Mode: volMode})
 	}
 	return v
 }
@@ -281,21 +294,32 @@ func (st actorStorage) prepareVolumeDirs(volumes []string, empty bool) error {
 	if !st.onVolume() || st.guest != nil {
 		return nil
 	}
-	if err := os.MkdirAll(st.upperDir, 0o700); err != nil {
-		return fmt.Errorf("while creating rootfs upper dir on the state volume: %w", err)
+	// Open through os.Root from volumeRoot so a symlink planted at the top
+	// level of the volume cannot redirect Mkdir or RemoveAll outside it.
+	volRoot, err := os.OpenRoot(st.volumeRoot)
+	if err != nil {
+		return fmt.Errorf("while opening state volume directory %q: %w", st.volumeRoot, err)
+	}
+	defer volRoot.Close()
+	if err := ensureRootSubdir(volRoot, volumeRootfsUpper, 0o700); err != nil {
+		return fmt.Errorf("while preparing rootfs upper dir on the state volume: %w", err)
 	}
 	if empty {
-		if err := os.RemoveAll(st.durableDir); err != nil {
-			return fmt.Errorf("while emptying durable-dir volumes on the state volume: %w", err)
+		if info, err := volRoot.Lstat(volumeDurableDir); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("durable-dir volumes dir on the state volume is not a directory")
+			}
+			if err := os.RemoveAll(st.durableDir); err != nil {
+				return fmt.Errorf("while emptying durable-dir volumes on the state volume: %w", err)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("while checking durable-dir volumes dir on the state volume: %w", err)
 		}
 	}
-	if err := os.MkdirAll(st.durableDir, 0o755); err != nil {
-		return fmt.Errorf("while creating durable-dir volumes dir on the state volume: %w", err)
+	if err := ensureRootSubdir(volRoot, volumeDurableDir, 0o755); err != nil {
+		return fmt.Errorf("while preparing durable-dir volumes dir on the state volume: %w", err)
 	}
-	// The guest can replace an entry of durableDir, so each volume directory
-	// is checked and created through os.Root, which does not follow a symlink
-	// out of it.
-	root, err := os.OpenRoot(st.durableDir)
+	root, err := volRoot.OpenRoot(volumeDurableDir)
 	if err != nil {
 		return fmt.Errorf("while opening durable-dir volumes dir on the state volume: %w", err)
 	}
@@ -320,14 +344,24 @@ func (st actorStorage) prepareVolumeDirs(volumes []string, empty bool) error {
 	return nil
 }
 
-// guestShutdownTimeout bounds how long a guest takes to sync its filesystems
-// and power off once its agent is told to stop.
-const guestShutdownTimeout = time.Minute
+func ensureRootSubdir(root *os.Root, name string, mode fs.FileMode) error {
+	info, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return root.Mkdir(name, mode)
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("%q is not a directory", name)
+	default:
+		return nil
+	}
+}
 
 // shutDownGuest stops the actor's containers and waits for the guest to power
 // off. The kata agent syncs the guest's filesystems before it powers the
 // guest off, so a state volume the guest mounts is complete once the VMM has
-// exited.
+// exited cleanly.
 func (s *AteWorkerService) shutDownGuest(ctx context.Context, ra *runningActor) error {
 	if ra == nil {
 		return apierror.FailedPrecondition("the actor has no guest to shut down")
@@ -338,17 +372,25 @@ func (s *AteWorkerService) shutDownGuest(ctx context.Context, ra *runningActor) 
 	if agent == nil {
 		return apierror.FailedPrecondition("the actor's guest agent is gone")
 	}
-	// The VMM exits when the guest powers off, which watchVM would otherwise
-	// report as a crash.
+	// The VMM and containers exit when the guest powers off, which watchVM
+	// and logContainerExit would otherwise report as a crash or unexpected
+	// exit.
+	agent.suppressExit.Store(true)
 	ra.stopping.Store(true)
-	ctx, cancel := context.WithTimeout(ctx, guestShutdownTimeout)
-	defer cancel()
 	// The agent can exit before it answers, so the VMM's exit is what counts.
 	destroyErr := agent.DestroySandbox(ctx)
 	select {
 	case <-ra.chProc.Done():
+		if ra.memory.Killed() {
+			return errors.New("the VMM was killed for memory before the guest finished syncing")
+		}
+		if !ra.chProc.Succeeded() {
+			return fmt.Errorf("the VMM exited abnormally (%s) while shutting down the guest (DestroySandbox: %v)", ra.chProc.Exit(), destroyErr)
+		}
 		return nil
 	case <-ctx.Done():
+		ra.stopping.Store(false)
+		agent.suppressExit.Store(false)
 		return fmt.Errorf("the guest did not power off: %w (DestroySandbox: %v)", ctx.Err(), destroyErr)
 	}
 }
@@ -358,6 +400,9 @@ func (s *AteWorkerService) shutDownGuest(ctx context.Context, ra *runningActor) 
 type volumeContents struct {
 	upper   bool
 	durable bool
+	// unsynced is whether the guest kept the volume mounted across the pause
+	// so uncommitted writes live only in guest memory.
+	unsynced bool
 	// upperLineage names the directory of the rootfs uppers, on a volume the
 	// guest mounts.
 	upperLineage string
@@ -365,7 +410,7 @@ type volumeContents struct {
 
 // writeStateVolumeMarker writes stateVolumeMarkerFile into checkpointDir,
 // listing what the state volume holds, and returns its name.
-func writeStateVolumeMarker(checkpointDir string, st actorStorage) (string, error) {
+func writeStateVolumeMarker(checkpointDir string, st actorStorage, fidelity ateworkerpb.SnapshotFidelity) (string, error) {
 	var lines []string
 	switch {
 	case st.guestUpper():
@@ -380,6 +425,9 @@ func writeStateVolumeMarker(checkpointDir string, st actorStorage) (string, erro
 	}
 	if st.durableOnVolume {
 		lines = append(lines, volumeDurableDir)
+	}
+	if st.guest != nil && fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		lines = append(lines, volumeGuestUnsynced)
 	}
 	file := filepath.Join(checkpointDir, stateVolumeMarkerFile)
 	if err := os.WriteFile(file, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
@@ -406,6 +454,8 @@ func readStateVolumeMarker(dir string) (volumeContents, error) {
 			c.upper, c.upperLineage = true, value
 		case volumeDurableDir:
 			c.durable = true
+		case volumeGuestUnsynced:
+			c.unsynced = true
 		case "":
 		default:
 			return volumeContents{}, fmt.Errorf("%s names %q, which this worker does not know", stateVolumeMarkerFile, name)
@@ -417,13 +467,16 @@ func readStateVolumeMarker(dir string) (volumeContents, error) {
 // restoresFromVolume returns what a restore of the snapshot in restoreDir, at
 // the given fidelity, takes from the actor's state volume instead of the
 // snapshot's archives. It fails when the snapshot left something on a state
-// volume that the actor's storage does not hold there, and when the restore
-// needs an archive extracted into a volume the guest mounts: the host cannot
-// do that.
+// volume that the actor's storage does not hold there, when a volume the
+// guest held mounted was not synced and guest memory is not restored, and
+// when the restore needs an archive extracted into a volume the guest mounts.
 func (st actorStorage) restoresFromVolume(restoreDir string, fidelity ateworkerpb.SnapshotFidelity) (volumeContents, error) {
 	c, err := readStateVolumeMarker(restoreDir)
 	if err != nil {
 		return volumeContents{}, err
+	}
+	if c.unsynced && fidelity != ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		return volumeContents{}, apierror.FailedPrecondition("the snapshot left dirty guest writes in memory and cannot restore the state volume without guest memory")
 	}
 	if st.guestUpper() && includesRootfs(fidelity) && !c.upper {
 		return volumeContents{}, apierror.FailedPrecondition("the snapshot archived the rootfs changes, and the guest overlays the rootfs on the actor's state volume")

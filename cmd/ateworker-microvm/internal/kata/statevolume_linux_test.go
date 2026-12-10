@@ -52,11 +52,19 @@ func TestCreateSandboxForActor_Storages(t *testing.T) {
 			{Driver: "virtio-fs", Source: "/dev/pmem1", Fstype: "ext4", Options: []string{"dax", "noatime", "nodev"}, MountPoint: "/run/kata-containers/sandbox/state-volume"},
 		}, wantDirs...),
 	}, {
-		name:   "disk",
+		name:   "disk on cold boot",
 		volume: &GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"noatime"}, Dirs: dirs},
 		want: append([]*agentpb.Storage{share,
 			{Driver: "blk", Source: "/dev/vda", Fstype: "btrfs", Options: []string{"noatime", "nodev"}, MountPoint: "/run/kata-containers/sandbox/state-volume"},
 		}, wantDirs...),
+	}, {
+		name:   "disk on restore keeps directory modes",
+		volume: &GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"noatime"}, Dirs: []GuestDir{{Path: "durable-dir"}, {Path: "durable-dir/data"}}},
+		want: []*agentpb.Storage{share,
+			{Driver: "blk", Source: "/dev/vda", Fstype: "btrfs", Options: []string{"noatime", "nodev"}, MountPoint: "/run/kata-containers/sandbox/state-volume"},
+			{Driver: "local", MountPoint: "/run/kata-containers/sandbox/state-volume/durable-dir"},
+			{Driver: "local", MountPoint: "/run/kata-containers/sandbox/state-volume/durable-dir/data"},
+		},
 	}}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

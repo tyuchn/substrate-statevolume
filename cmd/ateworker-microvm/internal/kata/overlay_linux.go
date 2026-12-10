@@ -36,6 +36,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -261,6 +262,9 @@ func StageImageVolume(ctx context.Context, src, id, cid, volumeName string) erro
 func StageMergedRootfs(ctx context.Context, bundleRootfs, upperBase, name, restoreID, cid string) error {
 	if name == "" || cid == "" {
 		return fmt.Errorf("StageMergedRootfs: empty container name or id")
+	}
+	if strings.ContainsAny(bundleRootfs, ",:") || strings.ContainsAny(upperBase, ",:") {
+		return fmt.Errorf("StageMergedRootfs: overlay path contains a delimiter")
 	}
 	dst := filepath.Join(SharedDir(restoreID), cid, "rootfs")
 	_, work := UpperWorkDirs(upperBase, name)
@@ -525,9 +529,13 @@ func (v *GuestStateVolume) storages() []*agentpb.Storage {
 		MountPoint: GuestStateVolumeDir,
 	}}
 	for _, d := range v.Dirs {
+		var options []string
+		if d.Mode != 0 {
+			options = []string{fmt.Sprintf("mode=%04o", d.Mode.Perm())}
+		}
 		storages = append(storages, &agentpb.Storage{
 			Driver:     localDriver,
-			Options:    []string{fmt.Sprintf("mode=%04o", d.Mode.Perm())},
+			Options:    options,
 			MountPoint: filepath.Join(GuestStateVolumeDir, d.Path),
 		})
 	}

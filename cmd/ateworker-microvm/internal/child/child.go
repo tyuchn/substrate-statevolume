@@ -77,6 +77,12 @@ func (p *Process) Stopped() bool {
 	return p.stopping.Load()
 }
 
+// Succeeded reports whether the process exited with status zero. Only valid
+// once Done is closed.
+func (p *Process) Succeeded() bool {
+	return p.state != nil && p.state.Success()
+}
+
 // Exit describes how the process exited. Only valid once Done is closed.
 func (p *Process) Exit() string {
 	if p.state == nil {

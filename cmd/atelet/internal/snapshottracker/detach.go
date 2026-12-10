@@ -16,11 +16,16 @@ package snapshottracker
 
 import (
 	"context"
+	"time"
 
 	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 )
+
+// releaseStateVolumeTimeout bounds a release of the actor's state volume so a
+// stalled plugin cannot hold an op in progress indefinitely.
+const releaseStateVolumeTimeout = time.Minute
 
 // beginDetachLocked begins a detach of the actor's latest local snapshot,
 // under a context derived from ctx, and returns its op and the func that runs
@@ -167,7 +172,9 @@ func (t *Tracker) finishDetach(ctx context.Context, actorUID string, op *actorOp
 		err = ctx.Err()
 	}
 	if err == nil && t.release != nil {
-		err = t.release(ctx, actorUID)
+		releaseCtx, releaseCancel := context.WithTimeout(ctx, releaseStateVolumeTimeout)
+		err = t.release(releaseCtx, actorUID)
+		releaseCancel()
 	}
 	if err == nil {
 		err = actordirs.RemoveActorFilesExceptState(actorUID)

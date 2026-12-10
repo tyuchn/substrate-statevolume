@@ -636,7 +636,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	attribution := p.actorAttribution()
 	// Post-boot kata-agent setup: sandbox, guest networking, start each container.
-	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs, p.storage, durableVolumeNames(containers)); err != nil {
+	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs, p.storage, durableVolumeNames(containers), p.emptyDurableVolumes); err != nil {
 		return err
 	}
 	tContainers := time.Now()
@@ -887,7 +887,7 @@ func buildFsConfigs(id string) []ch.FsConfig {
 // container on its own overlay rootfs. On failure it dumps guest diagnostics.
 // If the guest mounts the actor's state volume, st says so, and volumes are
 // the durable-dir volumes it holds.
-func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer, st actorStorage, volumes []string) error {
+func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer, st actorStorage, volumes []string, fresh bool) error {
 	id := attribution.UID
 	// Establish the agent sandbox + the kataShared virtio-fs mount (every
 	// container's merged rootfs, durable volumes, CSI volumes, and system-info
@@ -897,7 +897,7 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentCo
 	err := ac.CreateSandboxForActor(sbCtx, kata.CreateSandboxOpts{
 		SandboxID:   id,
 		Hostname:    ctrs[0].spec.Hostname,
-		StateVolume: st.guestStateVolume(volumes),
+		StateVolume: st.guestStateVolume(volumes, fresh),
 	})
 	sbCancel()
 	if err != nil {
@@ -965,7 +965,8 @@ func (s *AteWorkerService) startRootfsContainer(ctx context.Context, ac *agentCo
 // goroutine or under the actor's lock.
 type agentConn struct {
 	*kata.AgentClient
-	logWG sync.WaitGroup
+	logWG        sync.WaitGroup
+	suppressExit atomic.Bool
 }
 
 func newAgentConn(ac *kata.AgentClient) *agentConn {

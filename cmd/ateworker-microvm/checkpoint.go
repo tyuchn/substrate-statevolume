@@ -265,7 +265,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		return nil, err
 	}
 	if storage.onVolume() {
-		marker, err := writeStateVolumeMarker(checkpointDir, storage)
+		marker, err := writeStateVolumeMarker(checkpointDir, storage, scope)
 		if err != nil {
 			return nil, err
 		}

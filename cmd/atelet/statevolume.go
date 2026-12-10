@@ -35,6 +35,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	statevolume "go.ate.dev/substrate/api/statevolume/v1"
@@ -46,7 +48,12 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/pkg/sandboxclass"
+	"google.golang.org/grpc"
 )
+
+// defaultStateVolumePluginDir is where atelet discovers a state volume node
+// plugin socket when --statevolume-plugin-socket is empty and StateVolumes is enabled.
+const defaultStateVolumePluginDir = "/var/lib/kubelet/plugins"
 
 // stateVolumeAudience is the audience of the worker-for-actor JWT that
 // PrepareVolume carries.
@@ -71,18 +78,158 @@ var workerStateVolumeForms = map[statevolume.VolumeForm]ateworkerpb.StateVolumeF
 
 // stateVolumeNode is the node plugin atelet prepares state volumes through.
 type stateVolumeNode struct {
-	client statevolume.NodeProviderClient
-	jwts   *workerActorJWTs
+	client         statevolume.NodeProviderClient
+	jwts           *workerActorJWTs
+	explicitSocket string
+	pluginRoot     string
+
+	mu         sync.Mutex
+	socketPath string
+	socketDev  uint64
+	socketIno  uint64
+	conn       *grpc.ClientConn
+	dynClient  statevolume.NodeProviderClient
+	closed     bool
 }
 
-// newStateVolumeNode asks the plugin behind client for its capabilities.
-func newStateVolumeNode(ctx context.Context, client statevolume.NodeProviderClient, workers ateapi.WorkerServiceClient) (*stateVolumeNode, error) {
-	if _, err := client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{}); err != nil {
-		return nil, fmt.Errorf("while getting the state volume plugin's capabilities: %w", err)
-	}
+// newDynamicStateVolumeNode constructs a stateVolumeNode that connects lazily
+// on demand, either to explicitSocket or by scanning pluginRoot.
+func newDynamicStateVolumeNode(workers ateapi.WorkerServiceClient, explicitSocket, pluginRoot string) *stateVolumeNode {
 	jwts := newWorkerActorJWTs(workers)
 	jwts.audience = stateVolumeAudience
-	return &stateVolumeNode{client: client, jwts: jwts}, nil
+	return &stateVolumeNode{
+		explicitSocket: explicitSocket,
+		pluginRoot:     pluginRoot,
+		jwts:           jwts,
+	}
+}
+
+func (n *stateVolumeNode) close() {
+	n.mu.Lock()
+	conn := n.conn
+	n.conn = nil
+	n.dynClient = nil
+	n.socketPath = ""
+	n.closed = true
+	n.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func (n *stateVolumeNode) getClient() (statevolume.NodeProviderClient, error) {
+	if n.client != nil {
+		return n.client, nil
+	}
+	sockPath, dev, ino, err := n.resolveSocketPath()
+	if err != nil {
+		return nil, err
+	}
+
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil, apierror.Unavailable("state volume node client is closed")
+	}
+	if n.dynClient != nil && n.socketPath == sockPath && n.socketDev == dev && n.socketIno == ino {
+		client := n.dynClient
+		n.mu.Unlock()
+		return client, nil
+	}
+	n.mu.Unlock()
+
+	conn, err := pluginsocket.Dial(sockPath, pluginsocket.ReadyWait)
+	if err != nil {
+		return nil, apierror.Unavailable("state volume node plugin dial failed").WithCause(err)
+	}
+	newClient := statevolume.NewNodeProviderClient(conn)
+
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		_ = conn.Close()
+		return nil, apierror.Unavailable("state volume node client is closed")
+	}
+	if n.dynClient != nil && n.socketPath == sockPath && n.socketDev == dev && n.socketIno == ino {
+		existing := n.dynClient
+		n.mu.Unlock()
+		_ = conn.Close()
+		return existing, nil
+	}
+	oldConn := n.conn
+	n.socketPath = sockPath
+	n.socketDev = dev
+	n.socketIno = ino
+	n.conn = conn
+	n.dynClient = newClient
+	n.mu.Unlock()
+
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+	return newClient, nil
+}
+
+func (n *stateVolumeNode) resolveSocketPath() (string, uint64, uint64, error) {
+	if n.explicitSocket != "" {
+		return statPluginSocket(n.explicitSocket)
+	}
+	if n.pluginRoot == "" {
+		return "", 0, 0, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+	}
+	patterns := []string{
+		filepath.Join(n.pluginRoot, "statevolume*", "node.sock"),
+		filepath.Join(n.pluginRoot, "*", "statevolume.sock"),
+	}
+	seen := map[string]struct{}{}
+	var matches []string
+	for _, pat := range patterns {
+		found, err := filepath.Glob(pat)
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("searching %q for state volume plugin sockets: %w", pat, err)
+		}
+		for _, p := range found {
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			info, err := os.Stat(p)
+			if err != nil || info.Mode()&os.ModeSocket == 0 {
+				continue
+			}
+			seen[p] = struct{}{}
+			matches = append(matches, p)
+		}
+	}
+	slices.Sort(matches)
+	if len(matches) == 0 {
+		return "", 0, 0, apierror.FailedPrecondition("the actor has a state volume, and atelet found no state volume plugin socket under %s", n.pluginRoot)
+	}
+	if len(matches) > 1 {
+		return "", 0, 0, apierror.FailedPrecondition("multiple state volume plugin sockets found under %s: %s", n.pluginRoot, strings.Join(matches, ", "))
+	}
+	return statPluginSocket(matches[0])
+}
+
+func statPluginSocket(path string) (string, uint64, uint64, error) {
+	if nodepath.UnderBasePath(path) {
+		return "", 0, 0, apierror.FailedPrecondition("state volume plugin socket %s is under %s", path, nodepath.BasePath)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", 0, 0, apierror.FailedPrecondition("the actor has a state volume, and state volume plugin socket %s is not present", path)
+		}
+		return "", 0, 0, fmt.Errorf("stating state volume plugin socket %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return "", 0, 0, apierror.FailedPrecondition("state volume plugin path %s is not a Unix socket", path)
+	}
+	var dev, ino uint64
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		dev = uint64(st.Dev)
+		ino = st.Ino
+	}
+	return path, dev, ino, nil
 }
 
 // stateVolumeRecord is the state volume atelet prepared for an actor on this
@@ -183,11 +330,15 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 	if s.stateVolumes == nil {
 		return nil, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
+	client, err := s.stateVolumes.getClient()
+	if err != nil {
+		return nil, err
+	}
 	accepted := stateVolumeForms[sandboxClass]
 	if len(accepted) == 0 {
 		return nil, apierror.FailedPrecondition("sandbox class %q does not support state volumes", sandboxClass)
 	}
-	caps, err := s.stateVolumes.client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{})
+	caps, err := client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{})
 	if err != nil {
 		return nil, pluginsocket.CallError(fmt.Errorf("while getting the state volume plugin's capabilities: %w", err))
 	}
@@ -230,7 +381,7 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 		slog.Any("offered_forms", forms),
 		slog.String("restore_point", contents.restorePoint),
 		slog.Bool("discard_contents", contents.discard))
-	resp, err := s.stateVolumes.client.PrepareVolume(ctx, &statevolume.PrepareVolumeRequest{
+	resp, err := client.PrepareVolume(ctx, &statevolume.PrepareVolumeRequest{
 		VolumeHandle:    vol.GetVolumeHandle(),
 		ActorUid:        actor.uid,
 		ActorJwt:        jwt,
@@ -305,13 +456,17 @@ func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID st
 	if s.stateVolumes == nil {
 		return false, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
+	client, err := s.stateVolumes.getClient()
+	if err != nil {
+		return false, err
+	}
 	targetDir := ateletpath.StateVolumeTargetDir(actorUID)
 	slog.InfoContext(ctx, "Calling state volume node plugin FlushVolume",
 		slog.String("actor_uid", actorUID),
 		slog.String("volume_handle", rec.VolumeHandle),
 		slog.String("target_dir", targetDir),
 		slog.String("restore_point", snapshotUUID))
-	resp, err := s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
+	resp, err := client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
 		ActorUid:     actorUID,
 		TargetDir:    targetDir,
@@ -339,12 +494,16 @@ func (s *Atelet) releaseStateVolume(ctx context.Context, actorUID string) error 
 	if s.stateVolumes == nil {
 		return apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
+	client, err := s.stateVolumes.getClient()
+	if err != nil {
+		return err
+	}
 	targetDir := ateletpath.StateVolumeTargetDir(actorUID)
 	slog.InfoContext(ctx, "Calling state volume node plugin ReleaseVolume",
 		slog.String("actor_uid", actorUID),
 		slog.String("volume_handle", rec.VolumeHandle),
 		slog.String("target_dir", targetDir))
-	if _, err := s.stateVolumes.client.ReleaseVolume(ctx, &statevolume.ReleaseVolumeRequest{
+	if _, err := client.ReleaseVolume(ctx, &statevolume.ReleaseVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
 		ActorUid:     actorUID,
 		TargetDir:    targetDir,

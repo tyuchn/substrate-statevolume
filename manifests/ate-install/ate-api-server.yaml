@@ -43,6 +43,11 @@ rules:
 - apiGroups: ["storage.k8s.io"]
   resources: ["storageclasses"]
   verbs: ["get", "watch", "list"]
+# Discovers an installed state volume controller Service when
+# --statevolume-controller-address is empty and StateVolumes is enabled.
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "watch", "list"]
 ---
 # Create Service Account for Workload Identity
 apiVersion: v1

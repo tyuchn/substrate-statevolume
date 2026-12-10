@@ -446,11 +446,8 @@ const GuestStateVolumeDir = "/run/kata-containers/sandbox/state-volume"
 // GuestStateVolume is an actor's state volume as the guest mounts it at
 // GuestStateVolumeDir.
 type GuestStateVolume struct {
-	// Device is the guest device node that holds the filesystem.
-	Device string
-	// Pmem is whether Device is a virtio-pmem device. Otherwise it is a
-	// virtio-blk disk.
-	Pmem    bool
+	// Device is the guest virtio-blk device node that holds the filesystem.
+	Device  string
 	Fstype  string
 	Options []string
 	// Dirs are created on the volume if absent, in order.
@@ -513,15 +510,8 @@ func (o *GuestOverlay) storage(containerID string) *agentpb.Storage {
 // storages returns the kata-agent storages that mount the volume and create
 // its directories.
 func (v *GuestStateVolume) storages() []*agentpb.Storage {
-	driver := blkDriver
-	if v.Pmem {
-		// The agent's nvdimm driver waits for an ACPI NVDIMM, which a
-		// virtio-pmem device is not. The virtio-fs driver only mounts its
-		// source, and the device is there from boot.
-		driver = virtioFSDriver
-	}
 	storages := []*agentpb.Storage{{
-		Driver: driver,
+		Driver: blkDriver,
 		Source: v.Device,
 		Fstype: v.Fstype,
 		// nodev as on the share: the workload writes the volume.

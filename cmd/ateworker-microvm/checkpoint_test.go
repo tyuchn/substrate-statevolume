@@ -440,14 +440,10 @@ func TestShutDownGuest(t *testing.T) {
 // volume it mounts, which the shutdown does and a pause does not. A MEMORY
 // checkpoint keeps the guest, so it pauses.
 func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
-	image := &ateworkerpb.StateVolume{
-		Form:   ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
-		Path:   "/var/lib/ate/state-volumes/" + testActor.UID + "/data.img",
-		Fstype: "ext4",
-	}
-	hostDir := &ateworkerpb.StateVolume{
-		Form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR,
-		Path: "/var/lib/ate/state-volumes/" + testActor.UID + "/mnt",
+	vhost := &ateworkerpb.StateVolume{
+		Form:   ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK,
+		Path:   "/var/lib/ate/state-volumes/" + testActor.UID + "/vhost.sock",
+		Fstype: "btrfs",
 	}
 	for _, tc := range []struct {
 		name         string
@@ -455,9 +451,8 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 		fidelity     ateworkerpb.SnapshotFidelity
 		wantShutdown bool
 	}{
-		{"image at ROOTFS", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, true},
-		{"image at MEMORY", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, false},
-		{"host directory at ROOTFS", hostDir, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
+		{"disk at ROOTFS", vhost, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, true},
+		{"disk at MEMORY", vhost, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, false},
 		{"no volume at ROOTFS", nil, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

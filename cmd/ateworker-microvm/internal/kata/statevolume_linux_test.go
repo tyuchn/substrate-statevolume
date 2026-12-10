@@ -46,12 +46,6 @@ func TestCreateSandboxForActor_Storages(t *testing.T) {
 		name: "no state volume",
 		want: []*agentpb.Storage{share},
 	}, {
-		name:   "pmem image",
-		volume: &GuestStateVolume{Device: "/dev/pmem1", Pmem: true, Fstype: "ext4", Options: []string{"dax", "noatime"}, Dirs: dirs},
-		want: append([]*agentpb.Storage{share,
-			{Driver: "virtio-fs", Source: "/dev/pmem1", Fstype: "ext4", Options: []string{"dax", "noatime", "nodev"}, MountPoint: "/run/kata-containers/sandbox/state-volume"},
-		}, wantDirs...),
-	}, {
 		name:   "disk on cold boot",
 		volume: &GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"noatime"}, Dirs: dirs},
 		want: append([]*agentpb.Storage{share,

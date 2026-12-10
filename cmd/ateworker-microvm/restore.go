@@ -186,13 +186,9 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	// Restore the durable-dir volumes before anything can observe them: for MEMORY
 	// that means before the share's virtiofsd starts, for the lower fidelities
 	// before the workload cold-starts. A snapshot that left them on the state
-	// volume has no archives of them: the volume holds them as they were. A
-	// snapshot with archives replaces what the volume holds.
-	if err := storage.prepareVolumeDirs(durableVolumeNames(p.containers), !fromVolume.durable); err != nil {
-		return nil, err
-	}
+	// volume has no archives of them.
 	if hasDurableVolumes(p.containers) && !fromVolume.durable {
-		if err := untarDurableVolumes(storage.durableDir, restoreDir, durableVolumeNames(p.containers)); err != nil {
+		if err := untarDurableVolumes(p.actorDirs.GetDurableDirVolumeMountsDir(), restoreDir, durableVolumeNames(p.containers)); err != nil {
 			return nil, err
 		}
 	}
@@ -766,16 +762,11 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, volume *guestVo
 		payload["kernel"] = kernel
 		changed = true
 	}
-	// The guest holds its state volume mounted, so the restored VM must have
-	// the device the snapshot was taken with, backed by the actor's volume.
-	volumeImage, volumeSocket := "", ""
+	// The guest holds its state volume disk mounted, so the restored VM must
+	// have the disk the snapshot was taken with, backed by the actor's socket.
+	volumeSocket := ""
 	if volume != nil {
-		switch volume.form {
-		case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
-			volumeImage = volume.path
-		case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK:
-			volumeSocket = volume.path
-		}
+		volumeSocket = volume.path
 	}
 	// A VM has no disk but a vhost-user-blk state volume.
 	disks, _ := cfg["disks"].([]any)
@@ -801,7 +792,7 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, volume *guestVo
 		return apierror.FailedPrecondition("the actor has a vhost-user-blk state volume, and the snapshot was taken without one")
 	}
 	pmems, _ := cfg["pmem"].([]any)
-	guestImage, stateVolume := false, false
+	guestImage := false
 	for _, pm := range pmems {
 		pmm, ok := pm.(map[string]any)
 		if !ok {
@@ -814,24 +805,12 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, volume *guestVo
 				pmm["file"] = image
 				changed = true
 			}
-		case stateVolumeDeviceID:
-			if volumeImage == "" {
-				return apierror.FailedPrecondition("the snapshot was taken with a state volume image, and the actor has none")
-			}
-			stateVolume = true
-			if got, _ := pmm["file"].(string); got != volumeImage {
-				pmm["file"] = volumeImage
-				changed = true
-			}
 		default:
 			return fmt.Errorf("snapshot config %q has pmem device with unknown id %q", cfgPath, pmID)
 		}
 	}
 	if !guestImage {
 		return fmt.Errorf("snapshot config %q has no %q pmem device", cfgPath, guestImagePmemID)
-	}
-	if volumeImage != "" && !stateVolume {
-		return apierror.FailedPrecondition("the actor has a state volume image, and the snapshot was taken without one")
 	}
 	if !changed {
 		// Same-actor resume: nothing to rewrite, so leave a preserved snapshot untouched.

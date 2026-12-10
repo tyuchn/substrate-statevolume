@@ -463,9 +463,6 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err := os.MkdirAll(kata.VMDir(actorUID), 0o700); err != nil {
 		return fmt.Errorf("while creating VM dir: %w", err)
 	}
-	if err := p.storage.prepareVolumeDirs(durableVolumeNames(containers), p.emptyDurableVolumes); err != nil {
-		return err
-	}
 
 	// Stage the host upper dir in the background (pristine, or from a ROOTFS
 	// snapshot's tars) and join it right before the overlay mounts need it,
@@ -685,7 +682,6 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 // sandbox state is clean. Both RunWorkload and RestoreWorkload go through here.
 // st decides where each spec takes the durable-dir volumes from.
 func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *ateworkerpb.ActorDirs, st actorStorage, containers []*ateworkerpb.Container) ([]actorContainer, error) {
-	actorDirs = st.actorDirs(actorDirs)
 	ctrs := make([]actorContainer, len(containers))
 	for i, c := range containers {
 		cn := c.GetName()
@@ -751,7 +747,7 @@ func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRun
 	// A state volume the guest mounts holds the durable-dir volumes, so the
 	// share has none.
 	if hasDurableVolumes(containers) && st.guest == nil {
-		if err := s.stageDurableVolumes(ctx, id, st.durableDir); err != nil {
+		if err := s.stageDurableVolumes(ctx, id, actorDirs.GetDurableDirVolumeMountsDir()); err != nil {
 			return nil, fmt.Errorf("while staging durable-dir volumes: %w", err)
 		}
 	}

@@ -45,6 +45,9 @@ const stateVolumeMarkerFile = "state-volume"
 // actorStorage is where an actor's rootfs uppers and durable-dir volumes are
 // on the host.
 type actorStorage struct {
+	// volumeRoot is the host directory PrepareVolume returned, opened with
+	// os.Root so symlinks at top level cannot redirect host ops.
+	volumeRoot string
 	// upperDir holds one rootfs upper per container (see kata.UpperWorkDirs).
 	upperDir string
 	// durableDir holds one directory per durable-dir volume.
@@ -65,6 +68,7 @@ func resolveActorStorage(actorDirs *ateworkerpb.ActorDirs, volume *ateworkerpb.S
 	switch volume.GetForm() {
 	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR:
 		return actorStorage{
+			volumeRoot: volume.GetPath(),
 			upperDir:   filepath.Join(volume.GetPath(), "rootfs-upper"),
 			durableDir: filepath.Join(volume.GetPath(), "durable-dir"),
 			onVolume:   true,
@@ -95,21 +99,33 @@ func (st actorStorage) prepareVolumeDirs(volumes []string, empty bool) error {
 	if !st.onVolume {
 		return nil
 	}
-	if err := os.MkdirAll(st.upperDir, 0o700); err != nil {
-		return fmt.Errorf("while creating rootfs upper dir on the state volume: %w", err)
+	volRoot, err := os.OpenRoot(st.volumeRoot)
+	if err != nil {
+		return fmt.Errorf("while opening state volume directory %q: %w", st.volumeRoot, err)
+	}
+	defer volRoot.Close()
+	if err := ensureRootSubdir(volRoot, "rootfs-upper", 0o700); err != nil {
+		return fmt.Errorf("while preparing rootfs upper dir on the state volume: %w", err)
 	}
 	if empty {
-		if err := os.RemoveAll(st.durableDir); err != nil {
-			return fmt.Errorf("while emptying durable-dir volumes on the state volume: %w", err)
+		if info, err := volRoot.Lstat("durable-dir"); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("durable-dir volumes dir on the state volume is not a directory")
+			}
+			if err := os.RemoveAll(st.durableDir); err != nil {
+				return fmt.Errorf("while emptying durable-dir volumes on the state volume: %w", err)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("while checking durable-dir volumes dir on the state volume: %w", err)
 		}
 	}
-	if err := os.MkdirAll(st.durableDir, 0o755); err != nil {
-		return fmt.Errorf("while creating durable-dir volumes dir on the state volume: %w", err)
+	if err := ensureRootSubdir(volRoot, "durable-dir", 0o755); err != nil {
+		return fmt.Errorf("while preparing durable-dir volumes dir on the state volume: %w", err)
 	}
 	// The guest can replace an entry of durableDir, so each volume directory
 	// is checked and created through os.Root, which does not follow a symlink
 	// out of it.
-	root, err := os.OpenRoot(st.durableDir)
+	root, err := volRoot.OpenRoot("durable-dir")
 	if err != nil {
 		return fmt.Errorf("while opening durable-dir volumes dir on the state volume: %w", err)
 	}
@@ -132,6 +148,20 @@ func (st actorStorage) prepareVolumeDirs(volumes []string, empty bool) error {
 		}
 	}
 	return nil
+}
+
+func ensureRootSubdir(root *os.Root, name string, mode fs.FileMode) error {
+	info, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return root.Mkdir(name, mode)
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("%q is not a directory", name)
+	default:
+		return nil
+	}
 }
 
 // writeStateVolumeMarker writes stateVolumeMarkerFile into checkpointDir and

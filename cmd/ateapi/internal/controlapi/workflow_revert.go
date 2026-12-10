@@ -85,6 +85,11 @@ func (w *ActorWorkflow) RevertActor(ctx context.Context, actorRef resources.Acto
 	if err != nil {
 		return nil, err
 	}
+	// TODO: reset the actor's state volume to the durable snapshot's restore
+	// point on revert.
+	if actor.GetStatus().GetStateVolume() != nil {
+		return nil, apierror.FailedPrecondition("Actor %s has a state volume, which cannot be reverted yet", actorRef)
+	}
 
 	var marked *ateapi.Actor
 	if marked, err = w.ensureMarkedReverting(leaseCtx, actorRef, actor); err != nil {

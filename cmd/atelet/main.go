@@ -904,6 +904,18 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		}
 	}()
 
+	if req.GetStateVolume() != nil {
+		if err := s.stopStaleStateVolumeWorker(ctx, workerStopTarget{
+			actorRef:         actorRef,
+			actorUID:         actorUID,
+			templateAtespace: req.GetActorTemplateAtespace(),
+			templateName:     req.GetActorTemplateName(),
+			spec:             req.GetSpec(),
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	s.systemInfoVolumes.Deregister(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
@@ -956,6 +968,12 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	spec, err := buildWorkerWorkloadSpec(req.GetSpec(), containerSpecs)
 	if err != nil {
 		return nil, apierror.InvalidArgument("invalid workload spec: %v", err)
+	}
+
+	if stateVolume != nil {
+		if err := recordStateVolumeWorker(actorUID, req.GetWorkerPodUid()); err != nil {
+			return nil, err
+		}
 	}
 
 	// Tell worker to start the workload. gVisor uses RunscPath; the micro-VM
@@ -1167,6 +1185,9 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 		// the workload intact as retriable.
 		return nil, workerCallError("CheckpointWorkload", err)
 	}
+	if err := recordStateVolumeWorker(actorUID, ""); err != nil {
+		return nil, err
+	}
 	// The snapshot commits on this node once worker has written it, in either
 	// upload mode.
 	snap := snapshottracker.SnapshotRef{
@@ -1194,7 +1215,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	// The snapshot leaves out what the state volume holds, so the volume is
 	// made durable before the snapshot commits. A retried Checkpoint flushes
 	// again.
-	sandboxRec.StateVolumeRestorePoint, err = s.flushStateVolume(opCtx, actorUID, req.GetSnapshot().GetSnapshotUuid())
+	sandboxRec.HasStateVolumeRestorePoint, err = s.flushStateVolume(opCtx, actorUID, req.GetSnapshot().GetSnapshotUuid())
 	if err != nil {
 		dPersist = time.Since(tPersist)
 		return nil, err
@@ -1917,12 +1938,22 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// A snapshot taken with the state volume restores onto the volume as it
 	// was at that checkpoint, if the driver recorded a restore point then.
 	// One with archives replaces what the volume holds, so the volume is
-	// prepared as it is.
+	// prepared as it is. Any lingering VM from a previous attempt is stopped
+	// before PrepareVolume resets the volume.
 	var stateVolume *ateworkerpb.StateVolume
+	if mountErr == nil && req.GetStateVolume() != nil {
+		mountErr = s.stopStaleStateVolumeWorker(ctx, workerStopTarget{
+			actorRef:         actorRef,
+			actorUID:         actorUID,
+			templateAtespace: req.GetActorTemplateAtespace(),
+			templateName:     req.GetActorTemplateName(),
+			spec:             req.GetSpec(),
+		})
+	}
 	if mountErr == nil {
 		var contents stateVolumeContents
-		if sandboxRec.OnStateVolume {
-			contents.restorePoint = sandboxRec.StateVolumeRestorePoint
+		if sandboxRec.OnStateVolume && sandboxRec.HasStateVolumeRestorePoint {
+			contents.restorePoint = req.GetSnapshot().GetSnapshotUuid()
 		}
 		stateVolume, mountErr = s.prepareStateVolume(ctx, actor, req.GetStateVolume(), runtimeRec.SandboxClass, contents)
 	}
@@ -1952,6 +1983,12 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 
 	actorDirs := ateletpath.ActorDirs(actorUID)
 	actorDirs.RestoreDir = checkpointDir
+
+	if stateVolume != nil {
+		if err := recordStateVolumeWorker(actorUID, req.GetWorkerPodUid()); err != nil {
+			return nil, err
+		}
+	}
 
 	// The worker_restore phase is opaque from here; worker logs its own breakdown of
 	// this call as "Actor restore phases".
@@ -2189,8 +2226,28 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 // A worker that is present but rejects the call still fails: that is a live
 // sandbox this could not tear down, and reclaiming its directories underneath
 // it would be worse than leaving them.
+type workerStopTarget struct {
+	actorRef         resources.ActorRef
+	actorUID         string
+	templateAtespace string
+	templateName     string
+	workerPodUID     string
+	spec             *ateletpb.WorkloadSpec
+}
+
 func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.TerminateRequest, actorRef resources.ActorRef, actorUID string) error {
-	workerPodUID := req.GetWorkerPodUid()
+	return s.terminateWorkloadOnWorkerPod(ctx, workerStopTarget{
+		actorRef:         actorRef,
+		actorUID:         actorUID,
+		templateAtespace: req.GetActorTemplateAtespace(),
+		templateName:     req.GetActorTemplateName(),
+		workerPodUID:     req.GetWorkerPodUid(),
+		spec:             req.GetSpec(),
+	})
+}
+
+func (s *Atelet) terminateWorkloadOnWorkerPod(ctx context.Context, target workerStopTarget) error {
+	actorRef, actorUID, workerPodUID := target.actorRef, target.actorUID, target.workerPodUID
 	if workerPodUID == "" {
 		// No worker named: the actor has no worker pod left, only state on
 		// this node, such as a suspended or crashed actor's on delete or revert.
@@ -2238,7 +2295,7 @@ func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.Te
 		return fmt.Errorf("failed to dial worker for terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 
-	spec, err := buildWorkerWorkloadSpec(req.GetSpec(), nil)
+	spec, err := buildWorkerWorkloadSpec(target.spec, nil)
 	if err != nil {
 		return apierror.InvalidArgument("invalid workload spec: %v", err)
 	}
@@ -2247,11 +2304,11 @@ func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.Te
 		return fmt.Errorf("failed to read the state volume record during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 	if _, err := client.TerminateWorkload(ctx, &ateworkerpb.TerminateWorkloadRequest{
-		Atespace:              req.GetAtespace(),
-		ActorName:             req.GetActorName(),
-		ActorUid:              req.GetActorUid(),
-		ActorTemplateAtespace: req.GetActorTemplateAtespace(),
-		ActorTemplateName:     req.GetActorTemplateName(),
+		Atespace:              actorRef.Atespace,
+		ActorName:             actorRef.Name,
+		ActorUid:              actorUID,
+		ActorTemplateAtespace: target.templateAtespace,
+		ActorTemplateName:     target.templateName,
 		RunscPath:             runscPathFor(assetPaths),
 		Spec:                  spec,
 		ActorDirs:             ateletpath.ActorDirs(actorUID),

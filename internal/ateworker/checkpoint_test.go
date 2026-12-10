@@ -132,6 +132,26 @@ func TestReuseCheckpointDataSnapshotFilesByFidelity(t *testing.T) {
 	if got := ReuseCheckpoint(checkpointDir, testBootID, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES); got != nil {
 		t.Fatalf("ReuseCheckpoint(VOLUMES with non-data files) = %v, want nil", got)
 	}
+
+	// State-volume ROOTFS snapshots carry only the state-volume marker, so
+	// SnapshotFiles and DataSnapshotFiles name the same file and OnStateVolume
+	// survives reuse.
+	marker := filepath.Join(checkpointDir, "state-volume")
+	if err := os.WriteFile(marker, []byte("durable-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svResp := &ateworkerpb.CheckpointWorkloadResponse{
+		SnapshotFiles:     []string{"state-volume"},
+		DataSnapshotFiles: []string{"state-volume"},
+		OnStateVolume:     true,
+	}
+	if err := RecordCheckpoint(checkpointDir, testBootID, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, svResp); err != nil {
+		t.Fatalf("RecordCheckpoint(ROOTFS state volume): %v", err)
+	}
+	got = ReuseCheckpoint(checkpointDir, testBootID, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS)
+	if got == nil || !got.GetOnStateVolume() || !slices.Equal(got.GetSnapshotFiles(), svResp.GetSnapshotFiles()) || !slices.Equal(got.GetDataSnapshotFiles(), svResp.GetDataSnapshotFiles()) {
+		t.Fatalf("ReuseCheckpoint(ROOTFS state volume) = %v, want %v", got, svResp)
+	}
 }
 
 // TestCheckpointContext checks that a checkpoint outlives its canceled caller

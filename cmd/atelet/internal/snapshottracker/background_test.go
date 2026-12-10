@@ -578,6 +578,57 @@ func TestStartPrunesLocalSnapshotsFromEarlierBoot(t *testing.T) {
 // Forget cancels the actor's background operation in progress and waits for it
 // to end, releasing the actor's lock meanwhile, before it drops the actor's
 // state in memory and on disk.
+// An actor left on a node that reboots must release its state volume when
+// the node clears its files on startup, and keep them if the release fails.
+func TestStartReleasesStateVolumeBeforeRebootPrune(t *testing.T) {
+	useTempNodeDirs(t)
+	t0 := time.Unix(1_700_000_000, 0).Add(-testDetachDelay)
+	before := New(t.Context(), newFakeSnapshotStore(), clocktesting.NewFakeClock(t0), WithUploadDelay(testUploadDelay), WithDetachDelay(testDetachDelay))
+
+	const okActor = "actor-reboot-ok"
+	const failActor = "actor-reboot-fail"
+	for _, uid := range []string{okActor, failActor} {
+		dir := ateletpath.LocalSnapshotDir(uid, "s1")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "checkpoint.img"), []byte("memory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ateletpath.OCIBundleDir(uid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ref := testRef("s1", 1, t0)
+		before.CommitDurable(uid, ref)
+		before.CommitLocal(uid, ref)
+	}
+
+	var released []string
+	after := New(t.Context(), newFakeSnapshotStore(), clocktesting.NewFakeClock(time.Unix(1_700_000_000, 0)),
+		withCurrentBoot("boot-2"),
+		WithUploadDelay(testUploadDelay),
+		WithDetachDelay(testDetachDelay),
+		WithRelease(func(_ context.Context, actorUID string) error {
+			released = append(released, actorUID)
+			if actorUID == failActor {
+				return errors.New("plugin busy")
+			}
+			return nil
+		}))
+	setWorkers(after, 0, 0)
+	startReporting(after, newFakeReporter())
+
+	if !slices.Contains(released, okActor) {
+		t.Errorf("released = %v, want %s released", released, okActor)
+	}
+	if _, err := os.Stat(ateletpath.OCIBundleDir(okActor)); !os.IsNotExist(err) {
+		t.Errorf("okActor bundle dir = %v, want removed after release", err)
+	}
+	if _, err := os.Stat(ateletpath.OCIBundleDir(failActor)); err != nil {
+		t.Errorf("failActor bundle dir after failed release = %v, want kept", err)
+	}
+}
+
 func TestForgetWaitsForInFlightOp(t *testing.T) {
 	useActorDir(t)
 	tr := newTracker(t)

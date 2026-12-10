@@ -47,6 +47,7 @@ func TestResolveActorStorage(t *testing.T) {
 		name:   "a host directory holds both",
 		volume: hostDirVolume("/var/lib/ate/state-volumes/a/mnt"),
 		want: actorStorage{
+			volumeRoot: "/var/lib/ate/state-volumes/a/mnt",
 			upperDir:   "/var/lib/ate/state-volumes/a/mnt/rootfs-upper",
 			durableDir: "/var/lib/ate/state-volumes/a/mnt/durable-dir",
 			onVolume:   true,
@@ -156,19 +157,24 @@ func TestPrepareVolumeDirs(t *testing.T) {
 	// would let the next activation serve, or chmod, a directory outside the
 	// volume.
 	t.Run("rejects a volume directory replaced by a symlink", func(t *testing.T) {
-		st := newStorage(t)
-		victim := t.TempDir()
-		if err := os.MkdirAll(st.durableDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(victim, filepath.Join(st.durableDir, "data")); err != nil {
-			t.Fatal(err)
-		}
-		if err := st.prepareVolumeDirs([]string{"data"}, false); err == nil {
-			t.Fatal("prepareVolumeDirs accepted a symlink as a durable-dir volume")
-		}
-		if info, _ := os.Stat(victim); info.Mode().Perm() == 0o777 {
-			t.Errorf("the symlink's target was chmodded")
+		for _, link := range []string{"durable-dir/data", "durable-dir", "rootfs-upper"} {
+			t.Run(link, func(t *testing.T) {
+				st := newStorage(t)
+				victim := t.TempDir()
+				target := filepath.Join(st.volumeRoot, link)
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.prepareVolumeDirs([]string{"data"}, false); err == nil {
+					t.Fatalf("prepareVolumeDirs accepted symlink %q", link)
+				}
+				if info, _ := os.Stat(victim); info.Mode().Perm() == 0o777 {
+					t.Errorf("the symlink's target was chmodded")
+				}
+			})
 		}
 	})
 

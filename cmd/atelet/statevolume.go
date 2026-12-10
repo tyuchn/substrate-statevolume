@@ -20,9 +20,9 @@ package main
 // between activations. atelet has the node plugin prepare the volume before a
 // Run or Restore reaches the worker, flush it once a Checkpoint has stopped
 // the workload, and release it when the actor's files leave the node: at a
-// detach, a Terminate, or a Checkpoint that keeps no local snapshot. In
-// between, a suspended actor's volume stays prepared, so resuming it here
-// does not wait for the driver.
+// detach, reboot cleanup, Terminate, or a Checkpoint that keeps no local
+// snapshot. In between, a suspended actor's volume stays prepared, so
+// resuming it here does not wait for the driver.
 
 import (
 	"context"
@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	statevolume "go.ate.dev/substrate/api/statevolume/v1"
@@ -55,7 +56,9 @@ const stateVolumeAudience = "statevolume-plugin.ate.dev"
 //
 // TODO: have workers advertise the forms they accept when they register.
 var stateVolumeForms = map[string][]statevolume.VolumeForm{
-	sandboxclass.MicroVM: {statevolume.VolumeForm_VOLUME_FORM_HOST_DIR},
+	sandboxclass.MicroVM: {
+		statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
+	},
 }
 
 // workerStateVolumeForms maps a plugin API form to the worker's.
@@ -68,20 +71,17 @@ var workerStateVolumeForms = map[statevolume.VolumeForm]ateworkerpb.StateVolumeF
 // stateVolumeNode is the node plugin atelet prepares state volumes through.
 type stateVolumeNode struct {
 	client statevolume.NodeProviderClient
-	// forms are the forms the driver can deliver a volume in on this node.
-	forms []statevolume.VolumeForm
-	jwts  *workerActorJWTs
+	jwts   *workerActorJWTs
 }
 
 // newStateVolumeNode asks the plugin behind client for its capabilities.
 func newStateVolumeNode(ctx context.Context, client statevolume.NodeProviderClient, workers ateapi.WorkerServiceClient) (*stateVolumeNode, error) {
-	caps, err := client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{})
-	if err != nil {
+	if _, err := client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{}); err != nil {
 		return nil, fmt.Errorf("while getting the state volume plugin's capabilities: %w", err)
 	}
 	jwts := newWorkerActorJWTs(workers)
 	jwts.audience = stateVolumeAudience
-	return &stateVolumeNode{client: client, forms: caps.GetSupportedForms(), jwts: jwts}, nil
+	return &stateVolumeNode{client: client, jwts: jwts}, nil
 }
 
 // stateVolumeRecord is the state volume atelet prepared for an actor on this
@@ -91,6 +91,10 @@ type stateVolumeRecord struct {
 	VolumeHandle string `json:"volumeHandle"`
 	// Unset until PrepareVolume has returned.
 	Attachment *stateVolumeAttachment `json:"attachment,omitempty"`
+	// WorkerPodUID is the worker pod the volume was last handed to for a Run
+	// or Restore, cleared once CheckpointWorkload finishes. A retried Run or
+	// Restore terminates it before resetting or discarding the volume.
+	WorkerPodUID string `json:"workerPodUid,omitempty"`
 }
 
 // stateVolumeAttachment is the worker's view of a prepared volume.
@@ -146,6 +150,18 @@ func readStateVolumeRecord(actorUID string) (*stateVolumeRecord, error) {
 	return rec, nil
 }
 
+// recordStateVolumeWorker records workerPodUID as holding the actor's
+// prepared state volume, or clears it when workerPodUID is empty. No-op when
+// the actor has no prepared volume.
+func recordStateVolumeWorker(actorUID, workerPodUID string) error {
+	rec, err := readStateVolumeRecord(actorUID)
+	if err != nil || rec == nil || rec.WorkerPodUID == workerPodUID {
+		return err
+	}
+	rec.WorkerPodUID = workerPodUID
+	return writeStateVolumeRecord(actorUID, rec)
+}
+
 // stateVolumeContents says what PrepareVolume leaves an actor's state volume
 // holding. The zero value keeps what the volume holds.
 type stateVolumeContents struct {
@@ -170,26 +186,37 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 	if len(accepted) == 0 {
 		return nil, apierror.FailedPrecondition("sandbox class %q does not support state volumes", sandboxClass)
 	}
+	caps, err := s.stateVolumes.client.GetCapabilities(ctx, &statevolume.GetCapabilitiesRequest{})
+	if err != nil {
+		return nil, pluginsocket.CallError(fmt.Errorf("while getting the state volume plugin's capabilities: %w", err))
+	}
 	// Offer the forms the class accepts that the driver has on this node, in
 	// the class's order of preference.
 	var forms []statevolume.VolumeForm
 	for _, form := range accepted {
-		if slices.Contains(s.stateVolumes.forms, form) {
+		if slices.Contains(caps.GetSupportedForms(), form) {
 			forms = append(forms, form)
 		}
 	}
 	if len(forms) == 0 {
-		return nil, apierror.FailedPrecondition("the state volume plugin offers %v on this node, and sandbox class %q accepts %v", s.stateVolumes.forms, sandboxClass, accepted)
+		return nil, apierror.FailedPrecondition("the state volume plugin offers %v on this node, and sandbox class %q accepts %v", caps.GetSupportedForms(), sandboxClass, accepted)
 	}
 	targetDir := ateletpath.StateVolumeTargetDir(actor.uid)
 	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		return nil, wrapFileSystemErr("while creating the state volume directory", err)
 	}
-	// Recorded before the call, so the volume is released even if atelet
-	// stops before the driver answers.
-	rec := &stateVolumeRecord{VolumeHandle: vol.GetVolumeHandle()}
-	if err := writeStateVolumeRecord(actor.uid, rec); err != nil {
+	// Recorded before the call when absent, so the volume is released even if
+	// atelet stops before the driver answers. Keep any prior attachment until
+	// PrepareVolume replaces it.
+	rec, err := readStateVolumeRecord(actor.uid)
+	if err != nil {
 		return nil, err
+	}
+	if rec == nil || rec.VolumeHandle != vol.GetVolumeHandle() {
+		rec = &stateVolumeRecord{VolumeHandle: vol.GetVolumeHandle()}
+		if err := writeStateVolumeRecord(actor.uid, rec); err != nil {
+			return nil, err
+		}
 	}
 	jwt, err := s.stateVolumes.jwts.get(ctx, actor)
 	if err != nil {
@@ -221,14 +248,19 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 
 // checkStateVolumeAttachment checks what the driver returned: one of the
 // forms atelet offered, at an absolute, clean path under nodepath.BasePath,
-// which is the only part of the node a worker reaches.
+// which is the only part of the node a worker reaches. A form the guest
+// mounts needs its filesystem type.
 func checkStateVolumeAttachment(a *statevolume.VolumeAttachment, offered []statevolume.VolumeForm) (*stateVolumeAttachment, error) {
 	if !slices.Contains(offered, a.GetForm()) {
 		return nil, fmt.Errorf("form %v was not offered", a.GetForm())
 	}
+	if a.GetForm() != statevolume.VolumeForm_VOLUME_FORM_HOST_DIR && a.GetFstype() == "" {
+		return nil, fmt.Errorf("form %v has no filesystem type", a.GetForm())
+	}
 	p := a.GetPath()
-	if !filepath.IsAbs(p) || filepath.Clean(p) != p || !nodepath.UnderBasePath(p) {
-		return nil, fmt.Errorf("path %q is not an absolute, clean path under %s", p, nodepath.BasePath)
+	// Host paths reach overlayfs mount options, which separate options on ",".
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || !nodepath.UnderBasePath(p) || strings.ContainsAny(p, ",:") {
+		return nil, fmt.Errorf("path %q is not a usable path under %s", p, nodepath.BasePath)
 	}
 	return &stateVolumeAttachment{
 		Form:         workerStateVolumeForms[a.GetForm()].String(),
@@ -249,17 +281,16 @@ func preparedStateVolume(actorUID string) (*ateworkerpb.StateVolume, error) {
 }
 
 // flushStateVolume has the driver make the actor's state volume durable, and
-// asks it to record a restore point named after the snapshot. It returns that
-// name if the driver recorded one. A restore of the snapshot then resets the
-// volume to it. The worker must have stopped the workload. It does nothing
-// for an actor without a prepared volume.
-func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID string) (restorePoint string, err error) {
+// asks it to record a restore point named after the snapshot. It returns
+// whether the driver recorded one. The worker has already stopped the
+// workload, so an error fails as Internal rather than Unavailable.
+func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID string) (recorded bool, err error) {
 	rec, err := readStateVolumeRecord(actorUID)
 	if err != nil || rec == nil {
-		return "", err
+		return false, err
 	}
 	if s.stateVolumes == nil {
-		return "", apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
+		return false, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
 	resp, err := s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
@@ -268,12 +299,9 @@ func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID st
 		RestorePoint: snapshotUUID,
 	})
 	if err != nil {
-		return "", pluginsocket.CallError(fmt.Errorf("while flushing the state volume: %w", err))
+		return false, fmt.Errorf("while flushing the state volume: %w", err)
 	}
-	if resp.GetRestorePointRecorded() {
-		return snapshotUUID, nil
-	}
-	return "", nil
+	return resp.GetRestorePointRecorded(), nil
 }
 
 // releaseStateVolume has the driver release the actor's state volume, then
@@ -303,4 +331,19 @@ func (s *Atelet) releaseStateVolume(ctx context.Context, actorUID string) error 
 		return wrapFileSystemErr("while removing the state volume record", err)
 	}
 	return nil
+}
+
+// stopStaleStateVolumeWorker terminates the worker pod that last received this
+// actor's prepared state volume, if a Run or Restore reached the worker without
+// a subsequent Checkpoint or Terminate clearing it.
+func (s *Atelet) stopStaleStateVolumeWorker(ctx context.Context, target workerStopTarget) error {
+	rec, err := readStateVolumeRecord(target.actorUID)
+	if err != nil || rec == nil || rec.WorkerPodUID == "" {
+		return err
+	}
+	target.workerPodUID = rec.WorkerPodUID
+	if err := s.terminateWorkloadOnWorkerPod(ctx, target); err != nil {
+		return err
+	}
+	return recordStateVolumeWorker(target.actorUID, "")
 }

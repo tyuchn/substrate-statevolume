@@ -84,9 +84,12 @@ type Config struct {
 
 	ObjectStorePlugin objectstore.ControlProviderClient
 	SnapshotLocation  string
-	// StateVolumePlugin creates and deletes actors' state volumes. nil when
-	// ate-api-server has no state volume plugin.
+	// StateVolumePlugin creates and deletes actors' state volumes. When nil,
+	// server.New uses StateVolumeControllerAddress or discovers a labeled
+	// Service when StateVolumes is enabled.
 	StateVolumePlugin statevolume.ControlProviderClient
+	// StateVolumeControllerAddress overrides Service discovery when set.
+	StateVolumeControllerAddress string
 
 	ActorJWTIssuer      string
 	ActorJWTAuthorities localjwtauthority.Pool
@@ -108,6 +111,7 @@ type Server struct {
 	controlSrv                 *controlapi.RPCService
 	templateReconciler         *controlapi.ActorTemplateReconciler
 	workerAssignmentReconciler *controlapi.WorkerAssignmentReconciler
+	stateVolumeCloser          *dynamicStateVolumeClient
 }
 
 // New builds the server. It starts the worker cache and the informers, which
@@ -153,6 +157,13 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	}, cfg.AteletDialerOptions...)
 	ateletDialer := controlapi.NewAteletDialer(ateletPodInformer.GetIndexer(), cfg.AteletSPIFFEID, cfg.AteletClientCredBundle, cfg.PodIdentityCACerts, dialerOpts...)
 
+	stateVolumePlugin := cfg.StateVolumePlugin
+	var dynamicStateVolume *dynamicStateVolumeClient
+	if stateVolumePlugin == nil && (cfg.StateVolumeControllerAddress != "" || (cfg.KubeClient != nil && cfg.PreviewGates.IsEnabled(preview.GateStateVolumes))) {
+		dynamicStateVolume = newDynamicStateVolumeClient(cfg.KubeClient, cfg.StateVolumeControllerAddress)
+		stateVolumePlugin = dynamicStateVolume
+	}
+
 	controlSrv, controlImpl := controlapi.NewRPCService(
 		cfg.Store,
 		workerCache,
@@ -166,7 +177,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.ActorIDCAs,
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
-		cfg.StateVolumePlugin,
+		stateVolumePlugin,
 	)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
@@ -221,6 +232,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		templateReconciler: templateReconciler,
 		// Crash the Actors lost when a Worker's worker restarts.
 		workerAssignmentReconciler: controlapi.NewWorkerAssignmentReconciler(cfg.Store, workerCache, cfg.PreviewGates),
+		stateVolumeCloser:          dynamicStateVolume,
 	}, nil
 }
 
@@ -233,6 +245,9 @@ func (s *Server) StartReconcilers(ctx context.Context) {
 // Close releases resources held by the server after gRPC serving stops.
 func (s *Server) Close() {
 	s.controlSrv.Close()
+	if s.stateVolumeCloser != nil {
+		s.stateVolumeCloser.close()
+	}
 }
 
 func requiredKubernetesCaches(ateletPods cache.SharedIndexInformer) map[string]cache.InformerSynced {

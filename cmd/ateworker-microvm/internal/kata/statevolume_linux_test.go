@@ -109,7 +109,7 @@ func TestStartRootfsContainer_Overlay(t *testing.T) {
 			Source: "overlay",
 			Fstype: "overlay",
 			Options: []string{
-				"lowerdir=/run/kata-containers/shared/containers/c_app/rootfs",
+				"lowerdir=/run/kata-containers/shared/containers/c_app/rootfs/.",
 				"upperdir=/run/vol/rootfs-upper/a/app/fs",
 				"workdir=/run/vol/rootfs-upper/a/app/work",
 				"metacopy=off",

@@ -61,7 +61,7 @@ func failedRestoreRootfs(t *testing.T, actorUID string, overlays bool) *ateworke
 		// t.TempDir can remove the bundle.
 		t.Cleanup(func() { _ = imagecache.UnmountBundlesUnder(dirs.GetOciBundleDir()) })
 	}
-	if _, err := (&AteWorkerService{}).buildActorContainers(actorUID, dirs, actorStorage{}, containers); err != nil {
+	if _, err := (&AteWorkerService{}).buildActorContainers(actorUID, dirs, "", containers); err != nil {
 		t.Fatalf("buildActorContainers: %v", err)
 	}
 	return dirs
@@ -95,7 +95,7 @@ func TestCleanupFailedRestoreRootfs(t *testing.T) {
 	t.Run("removes the rootfs upper dir", func(t *testing.T) {
 		actorUID := uuid.NewString()
 		dirs := failedRestoreRootfs(t, actorUID, false)
-		(&AteWorkerService{}).cleanupFailedRestoreRootfs(t.Context(), actorUID, dirs, actorStorage{upperDir: rootfsUpperDir(dirs)})
+		(&AteWorkerService{}).cleanupFailedRestoreRootfs(t.Context(), actorUID, dirs)
 		if _, err := os.Stat(rootfsUpperDir(dirs)); !os.IsNotExist(err) {
 			t.Errorf("rootfs upper dir after cleanup: stat = %v, want it removed", err)
 		}
@@ -108,7 +108,7 @@ func TestCleanupFailedRestoreRootfs(t *testing.T) {
 		if len(mountsUnder(t, dirs.GetOciBundleDir())) == 0 {
 			t.Fatal("buildActorContainers mounted no bundle rootfs overlay")
 		}
-		(&AteWorkerService{}).cleanupFailedRestoreRootfs(t.Context(), actorUID, dirs, actorStorage{upperDir: rootfsUpperDir(dirs)})
+		(&AteWorkerService{}).cleanupFailedRestoreRootfs(t.Context(), actorUID, dirs)
 		if got := mountsUnder(t, dirs.GetOciBundleDir()); len(got) != 0 {
 			t.Errorf("mounts under the bundle dir after cleanup = %v, want none", got)
 		}

@@ -77,7 +77,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	if err := validateFidelity(req.GetFidelity()); err != nil {
 		return nil, err
 	}
-	storage, err := resolveActorStorage(req.GetActorDirs(), req.GetStateVolume())
+	storage, err := resolveActorStorage(req.GetStateVolume())
 	if err != nil {
 		return nil, err
 	}
@@ -248,15 +248,15 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		g.Go(func() error {
 			t := time.Now()
 			var err error
-			durableFiles, err = s.tarDurableVolumes(gctx, storage.durableDir, checkpointDir, durableVolumeNames(req.GetSpec().GetContainers()))
+			durableFiles, err = s.tarDurableVolumes(gctx, actorDirs.GetDurableDirVolumeMountsDir(), checkpointDir, durableVolumeNames(req.GetSpec().GetContainers()))
 			dDurable = time.Since(t)
 			return err
 		})
 	}
-	if shipsRootfs && !storage.upperOnVolume {
+	if shipsRootfs {
 		g.Go(func() error {
 			t := time.Now()
-			err := s.tarRootfsUpper(gctx, storage.upperDir, checkpointDir, containerNames(req.GetSpec().GetContainers()))
+			err := s.tarRootfsUpper(gctx, rootfsUpperDir(actorDirs), checkpointDir, containerNames(req.GetSpec().GetContainers()))
 			dUpper = time.Since(t)
 			return err
 		})
@@ -288,7 +288,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	// no memory.high or memory watch to put back.
 	snapshotRelease = nil
 	tTeardown := time.Now()
-	if err := s.terminateWorkload(ctx, attribution, actorDirs, storage); err != nil {
+	if err := s.terminateWorkload(ctx, attribution, actorDirs); err != nil {
 		slog.WarnContext(ctx, "failed to terminate workload after checkpoint",
 			slog.String("actor", attribution.Ref.String()),
 			slog.String("actorUID", actorUID),
@@ -535,9 +535,8 @@ func listFiles(dir string) ([]string, error) {
 }
 
 // teardownActor stops the ateworker-owned CH VMM for an actor. ra may be
-// nil (e.g. ateworker restarted and lost in-memory state). st is the storage
-// the actor ran on.
-func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDirs *ateworkerpb.ActorDirs, st actorStorage, ra *runningActor) error {
+// nil (e.g. ateworker restarted and lost in-memory state).
+func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDirs *ateworkerpb.ActorDirs, ra *runningActor) error {
 	// Stop offering the guest to GetWorkloadStats first, before anything below
 	// makes it stop answering. Clearing it here rather than alongside the
 	// attribution is what keeps a poll that lands mid-teardown on the
@@ -582,11 +581,8 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 	// Remove the rootfs upper dir: ateworker owns it — atelet's actor-dir reset
 	// doesn't know it — and its absence is what marks a worker as holding no
 	// disk-backed upper. Runs after the checkpoint tar, which is already on disk.
-	// An upper on the actor's state volume stays for the next activation.
-	if !st.upperOnVolume {
-		if err := os.RemoveAll(st.upperDir); err != nil {
-			slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
-		}
+	if err := os.RemoveAll(rootfsUpperDir(actorDirs)); err != nil {
+		slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
 	}
 
 	// Detach the bundle rootfs overlays composed in buildActorContainers, so
@@ -605,10 +601,6 @@ func (s *AteWorkerService) TerminateWorkload(ctx context.Context, req *ateworker
 	if err := ateworkervalidation.ValidateTerminateWorkloadRequest(ctx, req); err != nil {
 		return nil, err
 	}
-	storage, err := resolveActorStorage(req.GetActorDirs(), req.GetStateVolume())
-	if err != nil {
-		return nil, err
-	}
 	if !s.locks.Lock(ctx, req.GetActorUid()) {
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
@@ -620,7 +612,7 @@ func (s *AteWorkerService) TerminateWorkload(ctx context.Context, req *ateworker
 	if hosted != nil {
 		s.readFinal(ctx, hosted)
 	}
-	err = s.terminateWorkload(ctx, attribution, req.GetActorDirs(), storage)
+	err := s.terminateWorkload(ctx, attribution, req.GetActorDirs())
 	s.recordFinalIfEnded(ctx, hosted)
 	if err != nil {
 		return nil, fmt.Errorf("failed to terminate workload: %w", err)
@@ -642,7 +634,7 @@ func (s *AteWorkerService) endPreviousActivation(ctx context.Context, actorUID s
 		if old != nil {
 			s.readFinal(ctx, old)
 		}
-		if err := s.teardownActor(ctx, actorUID, actorDirs, ra.storage, ra); err != nil {
+		if err := s.teardownActor(ctx, actorUID, actorDirs, ra); err != nil {
 			return fmt.Errorf("while stopping the actor's previous micro-VM: %w", err)
 		}
 	}
@@ -652,21 +644,15 @@ func (s *AteWorkerService) endPreviousActivation(ctx context.Context, actorUID s
 	return nil
 }
 
-// terminateWorkload tears the actor down. st is the storage the caller's
-// request names. The storage a VM still running for the actor was started on
-// wins over it.
-func (s *AteWorkerService) terminateWorkload(ctx context.Context, actor resources.ActorAttribution, actorDirs *ateworkerpb.ActorDirs, st actorStorage) error {
+// terminateWorkload tears the actor down.
+func (s *AteWorkerService) terminateWorkload(ctx context.Context, actor resources.ActorAttribution, actorDirs *ateworkerpb.ActorDirs) error {
 	var errs []error
 	if err := s.tunnel.Deactivate(ctx, actor); err != nil {
 		errs = append(errs, fmt.Errorf("while deactivating actor networking: %w", err))
 	}
 
 	actorUID := actor.UID
-	ra := s.runningVM(actorUID)
-	if ra != nil {
-		st = ra.storage
-	}
-	if err := s.teardownActor(ctx, actorUID, actorDirs, st, ra); err != nil {
+	if err := s.teardownActor(ctx, actorUID, actorDirs, s.runningVM(actorUID)); err != nil {
 		errs = append(errs, fmt.Errorf("while tearing down actor: %w", err))
 	}
 	// Remove attribution after teardown; a failed checkpoint may leave the VM running.

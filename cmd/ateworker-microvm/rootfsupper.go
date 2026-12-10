@@ -83,18 +83,13 @@ func containerNames(containers []*ateworkerpb.Container) []string {
 // stageRootfsUpper prepares the host upper dir for a cold boot: pristine when
 // snapshotDir is empty, otherwise re-materialized from the per-container tars
 // a ROOTFS or MEMORY snapshot left in snapshotDir. Either way any previous
-// activation's contents are gone first. With keep set it leaves the dir as the
-// actor's state volume holds it. Must run after CleanupSandboxState has
-// dropped the overlay mounts that used the dir.
-func stageRootfsUpper(dir, snapshotDir string, keep bool, containers []string) error {
-	switch {
-	case keep:
-		return nil
-	case snapshotDir == "":
-		return resetRootfsUpperDir(dir)
-	default:
-		return untarRootfsUpper(dir, snapshotDir, containers)
+// activation's contents are gone first. Must run after CleanupSandboxState
+// has dropped the overlay mounts that used the dir.
+func stageRootfsUpper(actorDirs *ateworkerpb.ActorDirs, snapshotDir string, containers []string) error {
+	if snapshotDir == "" {
+		return resetRootfsUpperDir(actorDirs)
 	}
+	return untarRootfsUpper(rootfsUpperDir(actorDirs), snapshotDir, containers)
 }
 
 // resetRootfsUpperDir gives a cold boot a pristine upper directory: a cold
@@ -102,7 +97,8 @@ func stageRootfsUpper(dir, snapshotDir string, keep bool, containers []string) e
 // know about this directory, so ateworker wipes any previous activation's contents
 // itself. The per-container fs/work subdirectories are created by the overlay
 // staging (kata.StageMergedRootfs).
-func resetRootfsUpperDir(dir string) error {
+func resetRootfsUpperDir(actorDirs *ateworkerpb.ActorDirs) error {
+	dir := rootfsUpperDir(actorDirs)
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("while clearing rootfs upper dir %q: %w", dir, err)
 	}

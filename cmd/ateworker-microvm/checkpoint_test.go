@@ -445,10 +445,6 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 		Path:   "/var/lib/ate/state-volumes/" + testActor.UID + "/data.img",
 		Fstype: "ext4",
 	}
-	hostDir := &ateworkerpb.StateVolume{
-		Form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR,
-		Path: "/var/lib/ate/state-volumes/" + testActor.UID + "/mnt",
-	}
 	for _, tc := range []struct {
 		name         string
 		volume       *ateworkerpb.StateVolume
@@ -457,7 +453,6 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 	}{
 		{"image at ROOTFS", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, true},
 		{"image at MEMORY", image, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, false},
-		{"host directory at ROOTFS", hostDir, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
 		{"no volume at ROOTFS", nil, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,7 +463,7 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 			ra.guestAgent = agent
 			// The VM runs on the storage it was started with.
 			var err error
-			if ra.storage, err = resolveActorStorage(testDirs(), tc.volume); err != nil {
+			if ra.storage, err = resolveActorStorage(tc.volume); err != nil {
 				t.Fatal(err)
 			}
 			s := &AteWorkerService{

@@ -142,6 +142,12 @@ func newStateVolumeActor(t *testing.T, restorePoints bool) *stateVolumeActor {
 				statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
 				statevolume.VolumeForm_VOLUME_FORM_HOST_BLOCK_DEV,
 			},
+			attachment: &statevolume.VolumeAttachment{
+				Form:         statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
+				Path:         "/var/lib/ate/state-volumes/" + pluginActorUID + "/data.img",
+				Fstype:       "ext4",
+				MountOptions: []string{"dax", "noatime"},
+			},
 		},
 	}
 	a.rec.SandboxClass = "microvm"
@@ -182,7 +188,12 @@ func (a *stateVolumeActor) restoreRequest(t *testing.T, name string, generation 
 	}
 }
 
-var wantWorkerVolume = &ateworkerpb.StateVolume{Form: ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_HOST_DIR, Path: testVolumePath}
+var wantWorkerVolume = &ateworkerpb.StateVolume{
+	Form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
+	Path:         "/var/lib/ate/state-volumes/" + pluginActorUID + "/data.img",
+	Fstype:       "ext4",
+	MountOptions: []string{"dax", "noatime"},
+}
 
 // Run has the driver prepare the volume empty, in a form that the actor's
 // sandbox class accepts and the driver has, and hands the worker what the
@@ -197,7 +208,7 @@ func TestRunPreparesStateVolume(t *testing.T) {
 		ActorJwt:        "test-actor-jwt",
 		TargetDir:       ateletpath.StateVolumeTargetDir(pluginActorUID),
 		VolumeContext:   map[string]string{"bucket": "b"},
-		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK},
+		SupportedForms:  []statevolume.VolumeForm{statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE},
 		DiscardContents: true,
 	}
 	if !proto.Equal(got, want) {
@@ -208,33 +219,6 @@ func TestRunPreparesStateVolume(t *testing.T) {
 	}
 	if got := a.worker.stateVolume("RunWorkload"); !proto.Equal(got, wantWorkerVolume) {
 		t.Errorf("RunWorkload state volume = %v, want %v", got, wantWorkerVolume)
-	}
-}
-
-// An image reaches the worker with the filesystem type and mount options the
-// guest mounts it with.
-func TestRunPassesImageToWorker(t *testing.T) {
-	a := newStateVolumeActor(t, true)
-	image := "/var/lib/ate/state-volumes/" + pluginActorUID + "/data.img"
-	a.plugin.attachment = &statevolume.VolumeAttachment{
-		Form:         statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
-		Path:         image,
-		Fstype:       "ext4",
-		MountOptions: []string{"dax", "noatime"},
-	}
-	req := a.runRequest(t)
-	req.StateVolume = testStateVolume()
-	if _, err := a.s.Run(t.Context(), req); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	want := &ateworkerpb.StateVolume{
-		Form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE,
-		Path:         image,
-		Fstype:       "ext4",
-		MountOptions: []string{"dax", "noatime"},
-	}
-	if got := a.worker.stateVolume("RunWorkload"); !proto.Equal(got, want) {
-		t.Errorf("RunWorkload state volume = %v, want %v", got, want)
 	}
 }
 
@@ -277,19 +261,19 @@ func TestRunWithStateVolumeFailsWhenItCannotPrepare(t *testing.T) {
 	}, {
 		name: "the driver returns a path workers cannot reach",
 		mutate: func(a *stateVolumeActor) {
-			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: "/mnt/elsewhere"}
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, Fstype: "ext4", Path: "/mnt/elsewhere"}
 		},
 		want: codes.Internal,
 	}, {
 		name: "the driver returns an uncleaned path",
 		mutate: func(a *stateVolumeActor) {
-			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: testVolumePath + "/../mnt"}
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, Fstype: "ext4", Path: testVolumePath + "/../mnt"}
 		},
 		want: codes.Internal,
 	}, {
 		name: "the driver returns a path with a comma",
 		mutate: func(a *stateVolumeActor) {
-			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_HOST_DIR, Path: testVolumePath + ",dirty"}
+			a.plugin.attachment = &statevolume.VolumeAttachment{Form: statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE, Fstype: "ext4", Path: testVolumePath + ",dirty"}
 		},
 		want: codes.Internal,
 	}}

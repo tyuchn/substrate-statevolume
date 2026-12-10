@@ -57,9 +57,7 @@ const stateVolumeAudience = "statevolume-plugin.ate.dev"
 // TODO: have workers advertise the forms they accept when they register.
 var stateVolumeForms = map[string][]statevolume.VolumeForm{
 	sandboxclass.MicroVM: {
-		statevolume.VolumeForm_VOLUME_FORM_HOST_DIR,
 		statevolume.VolumeForm_VOLUME_FORM_RAW_IMAGE,
-		statevolume.VolumeForm_VOLUME_FORM_VHOST_USER_BLK,
 	},
 }
 

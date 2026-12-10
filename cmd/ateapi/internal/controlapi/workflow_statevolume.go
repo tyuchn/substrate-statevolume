@@ -17,6 +17,7 @@ package controlapi
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	statevolume "go.ate.dev/substrate/api/statevolume/v1"
@@ -62,8 +63,14 @@ func (w *ActorWorkflow) ensureStateVolumeCreated(ctx context.Context, actorRef r
 	if w.stateVolumePlugin == nil {
 		return nil, errNoStateVolumePlugin
 	}
+	volName := stateVolumeName(actor.GetMetadata().GetUid())
+	slog.InfoContext(ctx, "Calling state volume controller CreateVolume",
+		slog.String("actor", actorRef.String()),
+		slog.String("name", volName),
+		slog.Int64("capacity_bytes", cfg.GetCapacityBytes()),
+		slog.String("form", cfg.GetParameters()["form"]))
 	resp, err := w.stateVolumePlugin.CreateVolume(ctx, &statevolume.CreateVolumeRequest{
-		Name:          stateVolumeName(actor.GetMetadata().GetUid()),
+		Name:          volName,
 		CapacityBytes: cfg.GetCapacityBytes(),
 		Parameters:    cfg.GetParameters(),
 	})
@@ -73,6 +80,9 @@ func (w *ActorWorkflow) ensureStateVolumeCreated(ctx context.Context, actorRef r
 	if resp.GetVolumeHandle() == "" {
 		return nil, apierror.Internal("the state volume plugin returned no volume handle")
 	}
+	slog.InfoContext(ctx, "State volume controller CreateVolume succeeded",
+		slog.String("actor", actorRef.String()),
+		slog.String("volume_handle", resp.GetVolumeHandle()))
 	stored, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(actor), func(toUpdate *ateapi.Actor) error {
 		toUpdate.Status.StateVolume = &ateapi.ActorStateVolume{
 			VolumeHandle:  resp.GetVolumeHandle(),
@@ -103,6 +113,9 @@ func (w *ActorWorkflow) ensureStateVolumeDeleted(ctx context.Context, actor *ate
 	if w.stateVolumePlugin == nil {
 		return errNoStateVolumePlugin
 	}
+	slog.InfoContext(ctx, "Calling state volume controller DeleteVolume",
+		slog.String("actor_uid", actor.GetMetadata().GetUid()),
+		slog.String("volume_handle", vol.GetVolumeHandle()))
 	_, err = w.stateVolumePlugin.DeleteVolume(ctx, &statevolume.DeleteVolumeRequest{VolumeHandle: vol.GetVolumeHandle()})
 	if err != nil && status.Code(err) != codes.NotFound {
 		return pluginsocket.CallError(fmt.Errorf("while deleting the state volume: %w", err))

@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -224,6 +225,13 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 	if err != nil {
 		return nil, err
 	}
+	slog.InfoContext(ctx, "Calling state volume node plugin PrepareVolume",
+		slog.String("actor_uid", actor.uid),
+		slog.String("volume_handle", vol.GetVolumeHandle()),
+		slog.String("target_dir", targetDir),
+		slog.Any("offered_forms", forms),
+		slog.String("restore_point", contents.restorePoint),
+		slog.Bool("discard_contents", contents.discard))
 	resp, err := s.stateVolumes.client.PrepareVolume(ctx, &statevolume.PrepareVolumeRequest{
 		VolumeHandle:    vol.GetVolumeHandle(),
 		ActorUid:        actor.uid,
@@ -241,6 +249,11 @@ func (s *Atelet) prepareStateVolume(ctx context.Context, actor actorRef, vol *at
 	if err != nil {
 		return nil, apierror.Internal("the state volume plugin returned an unusable attachment: %v", err)
 	}
+	slog.InfoContext(ctx, "State volume node plugin PrepareVolume succeeded",
+		slog.String("actor_uid", actor.uid),
+		slog.String("volume_handle", vol.GetVolumeHandle()),
+		slog.String("form", attachment.Form),
+		slog.String("path", attachment.Path))
 	rec.Attachment = attachment
 	if err := writeStateVolumeRecord(actor.uid, rec); err != nil {
 		return nil, err
@@ -294,15 +307,25 @@ func (s *Atelet) flushStateVolume(ctx context.Context, actorUID, snapshotUUID st
 	if s.stateVolumes == nil {
 		return false, apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
+	targetDir := ateletpath.StateVolumeTargetDir(actorUID)
+	slog.InfoContext(ctx, "Calling state volume node plugin FlushVolume",
+		slog.String("actor_uid", actorUID),
+		slog.String("volume_handle", rec.VolumeHandle),
+		slog.String("target_dir", targetDir),
+		slog.String("restore_point", snapshotUUID))
 	resp, err := s.stateVolumes.client.FlushVolume(ctx, &statevolume.FlushVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
 		ActorUid:     actorUID,
-		TargetDir:    ateletpath.StateVolumeTargetDir(actorUID),
+		TargetDir:    targetDir,
 		RestorePoint: snapshotUUID,
 	})
 	if err != nil {
 		return false, fmt.Errorf("while flushing the state volume: %w", err)
 	}
+	slog.InfoContext(ctx, "State volume node plugin FlushVolume succeeded",
+		slog.String("actor_uid", actorUID),
+		slog.String("volume_handle", rec.VolumeHandle),
+		slog.Bool("restore_point_recorded", resp.GetRestorePointRecorded()))
 	return resp.GetRestorePointRecorded(), nil
 }
 
@@ -319,6 +342,10 @@ func (s *Atelet) releaseStateVolume(ctx context.Context, actorUID string) error 
 		return apierror.FailedPrecondition("the actor has a state volume, and atelet has no state volume plugin")
 	}
 	targetDir := ateletpath.StateVolumeTargetDir(actorUID)
+	slog.InfoContext(ctx, "Calling state volume node plugin ReleaseVolume",
+		slog.String("actor_uid", actorUID),
+		slog.String("volume_handle", rec.VolumeHandle),
+		slog.String("target_dir", targetDir))
 	if _, err := s.stateVolumes.client.ReleaseVolume(ctx, &statevolume.ReleaseVolumeRequest{
 		VolumeHandle: rec.VolumeHandle,
 		ActorUid:     actorUID,
@@ -326,6 +353,9 @@ func (s *Atelet) releaseStateVolume(ctx context.Context, actorUID string) error 
 	}); err != nil {
 		return pluginsocket.CallError(fmt.Errorf("while releasing the state volume: %w", err))
 	}
+	slog.InfoContext(ctx, "State volume node plugin ReleaseVolume succeeded",
+		slog.String("actor_uid", actorUID),
+		slog.String("volume_handle", rec.VolumeHandle))
 	if err := os.Remove(targetDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return wrapFileSystemErr("while removing the state volume directory", err)
 	}

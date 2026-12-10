@@ -395,10 +395,12 @@ func setNosuidNodev(dst string) error {
 
 // ReconstructSharedDirFromImage bind-mounts a container's OCI image rootfs at
 // <cid>/rootfs under SharedDir(restoreID) so virtiofsd serves it as the read-only
-// lower. LEGACY restores only: guests from retired guest-tmpfs-upper snapshots hold
-// this plain image tree open (their overlay upper lives inside the restored guest
-// memory), so the share must present the bare image, not a merged overlay. The bind
-// copies nothing on the host. cid is stable across the actor's lineage.
+// lower. For guests that overlay the rootfs themselves: one whose rootfs uppers
+// are on a state volume it mounts (see GuestOverlay), and one restored from a
+// retired guest-tmpfs-upper snapshot, whose upper is in the restored guest
+// memory. Both hold this plain image tree open, so the share must present the
+// bare image, not a merged overlay. The bind copies nothing on the host. cid is
+// stable across the actor's lineage.
 func ReconstructSharedDirFromImage(ctx context.Context, bundleRootfs, restoreID, cid string) error {
 	if cid == "" {
 		return fmt.Errorf("ReconstructSharedDirFromImage: empty container id")
@@ -463,7 +465,46 @@ const (
 	blkDriver = "blk"
 	// localDriver creates a directory in the guest. It mounts nothing.
 	localDriver = "local"
+	// overlayDriver mounts an overlay, after creating each directory a
+	// overlayCreateDir driver option names.
+	overlayDriver    = "overlayfs"
+	overlayCreateDir = "io.katacontainers.volume.overlayfs.create_directory"
 )
+
+// GuestOverlay has the guest mount a container's rootfs as an overlay: the
+// image from the share below, and directories of the guest's own above. Both
+// directories are on one guest filesystem. The agent creates them.
+type GuestOverlay struct {
+	UpperDir string
+	WorkDir  string
+}
+
+// guestBundleRootfs is where the agent runs a container's rootfs from. It
+// uses what is mounted there, or binds the spec's root there if nothing is.
+func guestBundleRootfs(containerID string) string {
+	return "/run/kata-containers/" + containerID + "/rootfs"
+}
+
+// storage returns the kata-agent storage that mounts the overlay as the
+// rootfs of the container.
+func (o *GuestOverlay) storage(containerID string) *agentpb.Storage {
+	return &agentpb.Storage{
+		Driver: overlayDriver,
+		Source: "overlay",
+		Fstype: "overlay",
+		// metacopy and index stay off for the reason StageMergedRootfs gives:
+		// the lower is rebuilt with new inodes for every activation.
+		Options: []string{
+			"lowerdir=" + GuestSharedRootfs(containerID),
+			"upperdir=" + o.UpperDir,
+			"workdir=" + o.WorkDir,
+			"metacopy=off",
+			"index=off",
+		},
+		DriverOptions: []string{overlayCreateDir + "=" + o.UpperDir, overlayCreateDir + "=" + o.WorkDir},
+		MountPoint:    guestBundleRootfs(containerID),
+	}
+}
 
 // storages returns the kata-agent storages that mount the volume and create
 // its directories.
@@ -521,9 +562,17 @@ func (a *AgentClient) CreateSandboxForActor(ctx context.Context, opts CreateSand
 // the stock kata flow: the agent's setup_bundle binds shared/<cid>/rootfs to
 // /run/kata-containers/<cid>/rootfs and the container runs there. Writable: the
 // host-side overlay upper receives the writes (the guest mounts no overlay itself).
-func (a *AgentClient) StartRootfsContainer(ctx context.Context, cid string, spec *specs.Spec) error {
+//
+// With overlay set, the share holds the bare image instead, and the guest
+// mounts the overlay itself with its own upper.
+func (a *AgentClient) StartRootfsContainer(ctx context.Context, cid string, spec *specs.Spec, overlay *GuestOverlay) error {
 	pbSpec := SpecToAgentPB(spec)
 	pbSpec.Root = &agentpb.Root{Path: GuestSharedRootfs(cid), Readonly: false}
+	var storages []*agentpb.Storage
+	if overlay != nil {
+		storages = []*agentpb.Storage{overlay.storage(cid)}
+		pbSpec.Root.Path = guestBundleRootfs(cid)
+	}
 	// Per-container cgroup under the shared /actor parent, so the guest
 	// kernel accounts an actor's containers hierarchically (see agentstats).
 	if pbSpec.Linux != nil {
@@ -532,6 +581,7 @@ func (a *AgentClient) StartRootfsContainer(ctx context.Context, cid string, spec
 	if err := a.CreateContainer(ctx, &agentpb.CreateContainerRequest{
 		ContainerId: cid,
 		ExecId:      cid,
+		Storages:    storages,
 		OCI:         pbSpec,
 	}); err != nil {
 		return fmt.Errorf("creating rootfs container %q: %w", cid, err)

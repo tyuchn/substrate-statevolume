@@ -145,10 +145,16 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 
 	// Checked before the previous activation ends, so a snapshot this actor
 	// cannot restore changes nothing.
-	fromVolume, err := storage.restoresFromVolume(restoreDir)
+	fromVolume, err := storage.restoresFromVolume(restoreDir, req.GetFidelity())
 	if err != nil {
 		return nil, err
 	}
+	// Below ROOTFS fidelity the workload starts on pristine rootfs uppers.
+	keepUpper := fromVolume.upper && includesRootfs(req.GetFidelity())
+	if storage, err = storage.withUpperLineage(req.GetActivationUid(), fromVolume, keepUpper); err != nil {
+		return nil, err
+	}
+	p.storage = storage
 
 	attribution := p.actorAttribution()
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor restoring", attribution)
@@ -306,7 +312,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	untarDone := make(chan error, 1)
 	untarJoined := false
 	go func() {
-		untarDone <- stageRootfsUpper(p.storage.upperDir, restoreDir, p.keepRootfsUpper, containerNames(p.containers))
+		untarDone <- p.storage.stageUpper(restoreDir, p.keepRootfsUpper, containerNames(p.containers))
 	}()
 	defer func() {
 		if !untarJoined {

@@ -153,6 +153,11 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	// The actor's CH was booted by RunWorkload or relaunched by RestoreWorkload;
 	// either way ateworker owns it and tracks its api-socket.
 	ra := s.runningVM(actorUID)
+	if ra != nil {
+		// The storage the VM runs on names where the guest keeps its rootfs
+		// uppers, which the request cannot.
+		storage = ra.storage
+	}
 	chSocket := kata.CLHSocketPath(actorUID)
 	if ra != nil && ra.apiSocket != "" {
 		chSocket = ra.apiSocket

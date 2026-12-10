@@ -259,6 +259,10 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err != nil {
 		return nil, err
 	}
+	// A new workload starts from its image, so with pristine rootfs uppers.
+	if storage, err = storage.withUpperLineage(req.GetActivationUid(), volumeContents{}, false); err != nil {
+		return nil, err
+	}
 	if !s.locks.Lock(ctx, req.GetActorUid()) {
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
@@ -470,7 +474,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	upperDone := make(chan error, 1)
 	upperJoined := false
 	go func() {
-		upperDone <- stageRootfsUpper(p.storage.upperDir, p.rootfsUpperSnapshotDir, p.keepRootfsUpper, containerNames(containers))
+		upperDone <- p.storage.stageUpper(p.rootfsUpperSnapshotDir, p.keepRootfsUpper, containerNames(containers))
 	}()
 	defer func() {
 		if !upperJoined {
@@ -632,7 +636,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	attribution := p.actorAttribution()
 	// Post-boot kata-agent setup: sandbox, guest networking, start each container.
-	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs, p.storage.guestStateVolume(durableVolumeNames(containers))); err != nil {
+	if err := s.startActorContainers(ctx, ac, attribution, vsockPath, ctrs, p.storage, durableVolumeNames(containers)); err != nil {
 		return err
 	}
 	tContainers := time.Now()
@@ -728,7 +732,13 @@ func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *atew
 func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRuntime, id string, actorDirs *ateworkerpb.ActorDirs, st actorStorage, ctrs []actorContainer, containers []*ateworkerpb.Container, procAttr *syscall.SysProcAttr) (*child.Process, error) {
 	upperBase := st.upperDir
 	for _, c := range ctrs {
-		if err := kata.StageMergedRootfs(ctx, c.bundleRootfs, upperBase, c.name, id, c.id); err != nil {
+		if st.guestUpper() {
+			// The guest overlays the rootfs itself, so the share holds the
+			// bare image, read-only.
+			if err := kata.ReconstructSharedDirFromImage(ctx, c.bundleRootfs, id, c.id); err != nil {
+				return nil, fmt.Errorf("while staging the image rootfs for %q: %w", c.name, err)
+			}
+		} else if err := kata.StageMergedRootfs(ctx, c.bundleRootfs, upperBase, c.name, id, c.id); err != nil {
 			return nil, fmt.Errorf("while staging merged rootfs for %q: %w", c.name, err)
 		}
 		for _, vm := range c.imageMounts {
@@ -875,8 +885,9 @@ func buildFsConfigs(id string) []ch.FsConfig {
 // does at boot: establish the sandbox once (mounting the kataShared virtio-fs base),
 // configure guest networking (eth0 IP/MAC/MTU + routes) once, then start each
 // container on its own overlay rootfs. On failure it dumps guest diagnostics.
-// stateVolume is the actor's state volume if the guest mounts it.
-func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer, stateVolume *kata.GuestStateVolume) error {
+// If the guest mounts the actor's state volume, st says so, and volumes are
+// the durable-dir volumes it holds.
+func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, ctrs []actorContainer, st actorStorage, volumes []string) error {
 	id := attribution.UID
 	// Establish the agent sandbox + the kataShared virtio-fs mount (every
 	// container's merged rootfs, durable volumes, CSI volumes, and system-info
@@ -886,7 +897,7 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentCo
 	err := ac.CreateSandboxForActor(sbCtx, kata.CreateSandboxOpts{
 		SandboxID:   id,
 		Hostname:    ctrs[0].spec.Hostname,
-		StateVolume: stateVolume,
+		StateVolume: st.guestStateVolume(volumes),
 	})
 	sbCancel()
 	if err != nil {
@@ -910,7 +921,7 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentCo
 	tNetwork := time.Now()
 
 	for _, c := range ctrs {
-		if err := s.startRootfsContainer(ctx, ac, attribution, vsockPath, c); err != nil {
+		if err := s.startRootfsContainer(ctx, ac, attribution, vsockPath, c, st.guestOverlay(c.name)); err != nil {
 			return err
 		}
 	}
@@ -927,10 +938,11 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *agentCo
 // forwarding its stdout and stderr and watching for its exit. On failure it
 // dumps the guest's view of the shared tree.
 //
-// Its spec binds every declared volume at its mount path.
-func (s *AteWorkerService) startRootfsContainer(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, c actorContainer) error {
+// Its spec binds every declared volume at its mount path. With overlay set,
+// the guest overlays the rootfs itself.
+func (s *AteWorkerService) startRootfsContainer(ctx context.Context, ac *agentConn, attribution resources.ActorAttribution, vsockPath string, c actorContainer, overlay *kata.GuestOverlay) error {
 	cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err := ac.StartRootfsContainer(cCtx, c.id, c.spec)
+	err := ac.StartRootfsContainer(cCtx, c.id, c.spec, overlay)
 	cancel()
 	if err != nil {
 		if s.guestDebug {

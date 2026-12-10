@@ -359,8 +359,8 @@ func (x *ActorDirs) GetSandboxAssetsDir() string {
 
 // StateVolume is an actor's state volume as its driver prepared it on this
 // node. atelet passes on what the driver returned. The volume holds the
-// actor's durable-dir volumes and, for a host directory, its rootfs changes,
-// so the actor's snapshots carry neither.
+// actor's durable-dir volumes and, unless it is an image, its rootfs changes.
+// The actor's snapshots do not carry what the volume holds.
 //
 // +k8s:customValidation # path is an absolute, clean path under the directory atelet shares with workers
 type StateVolume struct {

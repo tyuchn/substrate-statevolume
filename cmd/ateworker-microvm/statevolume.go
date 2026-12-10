@@ -20,7 +20,7 @@ package main
 //
 // An actor with a state volume keeps its durable-dir volumes on the volume
 // instead of in its own directories on the node, and its rootfs uppers too
-// when the host mounts the volume. The volume outlives the activation, so a
+// unless the volume is an image. The volume outlives the activation, so a
 // checkpoint does not archive what the volume holds. It writes
 // stateVolumeMarkerFile instead, listing what that is. A restore takes what
 // the marker lists from the volume, and the rest from the snapshot's
@@ -32,6 +32,14 @@ package main
 // as a device and the guest mounts it at kata.GuestStateVolumeDir. The host
 // never mounts that filesystem, so the worker cannot archive it, extract into
 // it or empty it.
+//
+// The guest overlays each container's rootfs itself when the rootfs uppers
+// are on a volume it mounts. A boot that needs pristine uppers cannot empty
+// the old ones, so it starts a new directory of uppers, named after the
+// activation, and the marker names the directory a snapshot's uppers are in.
+//
+// TODO: delete the uppers earlier activations left on a volume the guest
+// mounts. The kata agent has no call that removes a directory.
 
 import (
 	"context"
@@ -41,6 +49,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -54,7 +63,9 @@ import (
 const (
 	// stateVolumeMarkerFile is the snapshot file a checkpoint writes in place
 	// of the archives of what the actor's state volume holds. Each line names
-	// one thing the volume holds: volumeRootfsUpper or volumeDurableDir.
+	// one thing the volume holds: volumeRootfsUpper or volumeDurableDir. On a
+	// volume the guest mounts, the rootfs uppers' line also names their
+	// directory, as "rootfs-upper=<directory>".
 	stateVolumeMarkerFile = "state-volume"
 
 	// volumeRootfsUpper and volumeDurableDir are the directories at the root
@@ -71,8 +82,13 @@ const (
 // actorStorage is where an actor's rootfs uppers and durable-dir volumes are.
 type actorStorage struct {
 	// upperDir is the host directory that holds one rootfs upper per
-	// container (see kata.UpperWorkDirs).
+	// container (see kata.UpperWorkDirs). Empty when the guest overlays the
+	// rootfs with uppers on guest.
 	upperDir string
+	// upperLineage names the directory of this activation's rootfs uppers on
+	// a volume the guest mounts, under volumeRootfsUpper. RunWorkload and
+	// RestoreWorkload set it.
+	upperLineage string
 	// durableDir is the host directory that holds one directory per
 	// durable-dir volume. Empty when the guest mounts them from guest.
 	durableDir string
@@ -119,10 +135,7 @@ func resolveActorStorage(actorDirs *ateworkerpb.ActorDirs, volume *ateworkerpb.S
 		if volume.GetFstype() == "" {
 			return actorStorage{}, apierror.InvalidArgument("state volume form %v needs a filesystem type", volume.GetForm())
 		}
-		// The rootfs uppers stay in the actor's own directory. The host
-		// overlays them on the image, so they cannot be in the guest.
-		return actorStorage{
-			upperDir:        rootfsUpperDir(actorDirs),
+		st := actorStorage{
 			durableOnVolume: true,
 			guest: &guestVolume{
 				form:         volume.GetForm(),
@@ -130,7 +143,16 @@ func resolveActorStorage(actorDirs *ateworkerpb.ActorDirs, volume *ateworkerpb.S
 				fstype:       volume.GetFstype(),
 				mountOptions: volume.GetMountOptions(),
 			},
-		}, nil
+		}
+		if volume.GetForm() == ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK {
+			// The guest overlays each rootfs on the volume's filesystem.
+			st.upperOnVolume = true
+		} else {
+			// An image holds the durable-dir volumes only. The host overlays
+			// the rootfs, with uppers in the actor's own directory.
+			st.upperDir = rootfsUpperDir(actorDirs)
+		}
+		return st, nil
 	default:
 		return actorStorage{}, apierror.InvalidArgument("state volume form %v is not supported", volume.GetForm())
 	}
@@ -158,6 +180,55 @@ func (st actorStorage) guestDurableDir() string {
 	return path.Join(kata.GuestStateVolumeDir, volumeDurableDir)
 }
 
+// guestUpper reports whether the guest overlays the rootfs, with uppers on
+// the state volume it mounts.
+func (st actorStorage) guestUpper() bool {
+	return st.guest != nil && st.upperOnVolume
+}
+
+// guestOverlay returns the overlay the guest mounts as the rootfs of the
+// container, or nil when the host overlays the rootfs.
+func (st actorStorage) guestOverlay(container string) *kata.GuestOverlay {
+	if !st.guestUpper() {
+		return nil
+	}
+	// The layout of kata.UpperWorkDirs, under this activation's directory.
+	dir := path.Join(kata.GuestStateVolumeDir, volumeRootfsUpper, st.upperLineage, container)
+	return &kata.GuestOverlay{UpperDir: path.Join(dir, "fs"), WorkDir: path.Join(dir, "work")}
+}
+
+// stageUpper prepares the rootfs uppers for a boot, as stageRootfsUpper does.
+// Uppers the guest holds need nothing from the host: upperLineage decides
+// whether the boot continues them or starts pristine.
+func (st actorStorage) stageUpper(snapshotDir string, keep bool, containers []string) error {
+	if st.guestUpper() {
+		return nil
+	}
+	return stageRootfsUpper(st.upperDir, snapshotDir, keep, containers)
+}
+
+// lineageRE is a directory name for an activation's rootfs uppers. Names are
+// activation UIDs. One read from a snapshot is checked, since it becomes part
+// of a path the guest mounts.
+var lineageRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// withUpperLineage returns the storage for an activation: with the uppers a
+// restore keeps, in the directory its snapshot names, or with pristine ones
+// in a new directory named after the activation.
+func (st actorStorage) withUpperLineage(activationUID string, kept volumeContents, keep bool) (actorStorage, error) {
+	if !st.guestUpper() {
+		return st, nil
+	}
+	st.upperLineage = activationUID
+	if keep {
+		st.upperLineage = kept.upperLineage
+	}
+	if !lineageRE.MatchString(st.upperLineage) {
+		return st, apierror.InvalidArgument("%q does not name a directory of rootfs uppers on the state volume", st.upperLineage)
+	}
+	return st, nil
+}
+
 // guestStateVolume returns the state volume as the kata agent mounts it, with
 // a directory for each durable-dir volume. It returns nil when the guest
 // mounts no state volume.
@@ -169,6 +240,10 @@ func (st actorStorage) guestStateVolume(volumes []string) *kata.GuestStateVolume
 		Fstype:  st.guest.fstype,
 		Options: st.guest.mountOptions,
 		Dirs:    []kata.GuestDir{{Path: volumeDurableDir, Mode: 0o755}},
+	}
+	if st.guestUpper() {
+		// Only root reads the uppers and work directories, as on the host.
+		v.Dirs = append(v.Dirs, kata.GuestDir{Path: volumeRootfsUpper, Mode: 0o700})
 	}
 	switch st.guest.form {
 	case ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_RAW_IMAGE:
@@ -283,13 +358,24 @@ func (s *AteWorkerService) shutDownGuest(ctx context.Context, ra *runningActor) 
 type volumeContents struct {
 	upper   bool
 	durable bool
+	// upperLineage names the directory of the rootfs uppers, on a volume the
+	// guest mounts.
+	upperLineage string
 }
 
 // writeStateVolumeMarker writes stateVolumeMarkerFile into checkpointDir,
 // listing what the state volume holds, and returns its name.
 func writeStateVolumeMarker(checkpointDir string, st actorStorage) (string, error) {
 	var lines []string
-	if st.upperOnVolume {
+	switch {
+	case st.guestUpper():
+		// Only the storage a VM was started on names the directory, so a
+		// checkpoint that lost track of its VM cannot write the marker.
+		if st.upperLineage == "" {
+			return "", errors.New("the directory of the guest's rootfs uppers is not known")
+		}
+		lines = append(lines, volumeRootfsUpper+"="+st.upperLineage)
+	case st.upperOnVolume:
 		lines = append(lines, volumeRootfsUpper)
 	}
 	if st.durableOnVolume {
@@ -314,9 +400,10 @@ func readStateVolumeMarker(dir string) (volumeContents, error) {
 	}
 	var c volumeContents
 	for line := range strings.Lines(string(data)) {
-		switch name := strings.TrimSpace(line); name {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
 		case volumeRootfsUpper:
-			c.upper = true
+			c.upper, c.upperLineage = true, value
 		case volumeDurableDir:
 			c.durable = true
 		case "":
@@ -327,15 +414,19 @@ func readStateVolumeMarker(dir string) (volumeContents, error) {
 	return c, nil
 }
 
-// restoresFromVolume returns what a restore of the snapshot in restoreDir
-// takes from the actor's state volume instead of the snapshot's archives. It
-// fails when the snapshot left something on a state volume that the actor's
-// storage does not hold there, and when the snapshot archived the durable-dir
-// volumes and the guest mounts them: the host cannot extract into those.
-func (st actorStorage) restoresFromVolume(restoreDir string) (volumeContents, error) {
+// restoresFromVolume returns what a restore of the snapshot in restoreDir, at
+// the given fidelity, takes from the actor's state volume instead of the
+// snapshot's archives. It fails when the snapshot left something on a state
+// volume that the actor's storage does not hold there, and when the restore
+// needs an archive extracted into a volume the guest mounts: the host cannot
+// do that.
+func (st actorStorage) restoresFromVolume(restoreDir string, fidelity ateworkerpb.SnapshotFidelity) (volumeContents, error) {
 	c, err := readStateVolumeMarker(restoreDir)
 	if err != nil {
 		return volumeContents{}, err
+	}
+	if st.guestUpper() && includesRootfs(fidelity) && !c.upper {
+		return volumeContents{}, apierror.FailedPrecondition("the snapshot archived the rootfs changes, and the guest overlays the rootfs on the actor's state volume")
 	}
 	if c.upper && !st.upperOnVolume {
 		return volumeContents{}, apierror.FailedPrecondition("the snapshot left the rootfs changes on a state volume, and the actor has none that holds them")

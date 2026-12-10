@@ -440,6 +440,11 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 			ra.apiSocket = serveVMMPing(t)
 			agent, calls := agentRecordingDestroy(t, nil)
 			ra.guestAgent = agent
+			// The VM runs on the storage it was started with.
+			var err error
+			if ra.storage, err = resolveActorStorage(testDirs(), tc.volume); err != nil {
+				t.Fatal(err)
+			}
 			s := &AteWorkerService{
 				locks:       actorlock.New(),
 				inFlight:    actorlock.NewInFlight(),
@@ -450,7 +455,7 @@ func TestCheckpointShutsDownGuestThatMountsStateVolume(t *testing.T) {
 			s.setRunningVM(testActor.UID, ra)
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 			defer cancel()
-			_, err := s.CheckpointWorkload(ctx, &ateworkerpb.CheckpointWorkloadRequest{
+			_, err = s.CheckpointWorkload(ctx, &ateworkerpb.CheckpointWorkloadRequest{
 				Atespace:    testActor.Ref.Atespace,
 				ActorName:   testActor.Ref.Name,
 				ActorUid:    testActor.UID,

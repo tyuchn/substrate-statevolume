@@ -445,10 +445,10 @@ func TestStartRootfsContainerForwardsLogs(t *testing.T) {
 			{name: "second", id: "c_second", spec: &specs.Spec{Hostname: "actor"}},
 		}
 
-		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctrs[0]); err != nil {
+		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctrs[0], nil); err != nil {
 			t.Fatalf("startRootfsContainer(first): %v", err)
 		}
-		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctrs[1]); err == nil {
+		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctrs[1], nil); err == nil {
 			t.Fatal("startRootfsContainer(second) succeeded, want error")
 		}
 		// Both streams return empty data after their first chunk, so the
@@ -520,7 +520,7 @@ func TestStartRootfsContainerForwardsLogs(t *testing.T) {
 		svc := NewService("pod-1", "cloud-hypervisor", false, 10, nil, actorlog.NewActorLogger(actorlog.NewSyncedWriter(&buf), false), "boot-1", actornet.IPv4)
 		ctr := actorContainer{name: "app", id: "c_app", spec: &specs.Spec{Hostname: "actor"}}
 
-		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctr); err != nil {
+		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctr, nil); err != nil {
 			t.Fatalf("startRootfsContainer: %v", err)
 		}
 
@@ -582,7 +582,7 @@ func TestStartRootfsContainerForwardsLogs(t *testing.T) {
 		svc := NewService("pod-1", "cloud-hypervisor", false, 10, nil, actorlog.NewActorLogger(w, false), "boot-1", actornet.IPv4)
 		ctr := actorContainer{name: "app", id: "c_app", spec: &specs.Spec{Hostname: "actor"}}
 
-		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctr); err != nil {
+		if err := svc.startRootfsContainer(t.Context(), ac, attr, vsockPath, ctr, nil); err != nil {
 			t.Fatalf("startRootfsContainer: %v", err)
 		}
 

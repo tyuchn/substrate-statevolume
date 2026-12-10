@@ -91,10 +91,10 @@ func TestResolveActorStorage(t *testing.T) {
 			},
 		},
 	}, {
-		name:   "a vhost-user-blk socket holds the durable-dir volumes, in the guest",
+		name:   "a vhost-user-blk socket holds both, in the guest",
 		volume: vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"),
 		want: actorStorage{
-			upperDir:        "/var/lib/ate/actors/a/rootfs-upper",
+			upperOnVolume:   true,
 			durableOnVolume: true,
 			guest: &guestVolume{
 				form:         ateworkerpb.StateVolumeForm_STATE_VOLUME_FORM_VHOST_USER_BLK,
@@ -269,6 +269,11 @@ func TestStateVolumeMarker(t *testing.T) {
 	}{
 		{name: "a host directory holds both", storage: actorStorage{upperOnVolume: true, durableOnVolume: true}, want: volumeContents{upper: true, durable: true}},
 		{name: "an image holds the durable-dir volumes", storage: actorStorage{durableOnVolume: true, guest: &guestVolume{}}, want: volumeContents{durable: true}},
+		{
+			name:    "a disk holds both, and the marker names the directory of the uppers",
+			storage: actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}, upperLineage: "activation-1"},
+			want:    volumeContents{upper: true, durable: true, upperLineage: "activation-1"},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -289,6 +294,15 @@ func TestStateVolumeMarker(t *testing.T) {
 			}
 		})
 	}
+
+	// A restore could not find the uppers of a snapshot that does not name
+	// their directory.
+	t.Run("a disk whose directory of uppers is unknown", func(t *testing.T) {
+		st := actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}}
+		if _, err := writeStateVolumeMarker(t.TempDir(), st); err == nil {
+			t.Error("writeStateVolumeMarker wrote a marker without the directory of the uppers")
+		}
+	})
 
 	t.Run("a snapshot without the marker left nothing on a volume", func(t *testing.T) {
 		got, err := readStateVolumeMarker(t.TempDir())
@@ -320,12 +334,17 @@ func TestRestoresFromVolume(t *testing.T) {
 	}
 	hostDir := actorStorage{upperOnVolume: true, durableOnVolume: true}
 	image := actorStorage{durableOnVolume: true, guest: &guestVolume{}}
+	disk := actorStorage{upperOnVolume: true, durableOnVolume: true, guest: &guestVolume{}, upperLineage: "activation-1"}
 	both, durableOnly, archives := markerDir(hostDir), markerDir(image), t.TempDir()
+	onDisk := markerDir(disk)
+	memory, volumes := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES
 
 	tests := []struct {
-		name     string
-		storage  actorStorage
-		dir      string
+		name    string
+		storage actorStorage
+		dir     string
+		// fidelity is the restore's. MEMORY when unset.
+		fidelity ateworkerpb.SnapshotFidelity
 		want     volumeContents
 		wantCode codes.Code
 	}{
@@ -335,13 +354,21 @@ func TestRestoresFromVolume(t *testing.T) {
 		{name: "an image keeps the durable-dir volumes", storage: image, dir: durableOnly, want: volumeContents{durable: true}},
 		{name: "archives cannot be extracted into an image", storage: image, dir: archives, wantCode: codes.FailedPrecondition},
 		{name: "an image does not hold the rootfs changes a snapshot left on a volume", storage: image, dir: both, wantCode: codes.FailedPrecondition},
+		{name: "a disk keeps both", storage: disk, dir: onDisk, want: volumeContents{upper: true, durable: true, upperLineage: "activation-1"}},
+		{name: "archived rootfs changes cannot be extracted into a disk", storage: disk, dir: durableOnly, wantCode: codes.FailedPrecondition},
+		{name: "a disk needs no rootfs changes below ROOTFS fidelity", storage: disk, dir: durableOnly, fidelity: volumes, want: volumeContents{durable: true}},
+		{name: "archives cannot be extracted into a disk", storage: disk, dir: archives, fidelity: volumes, wantCode: codes.FailedPrecondition},
 		{name: "archives and no volume", dir: archives},
 		{name: "a snapshot taken with a volume cannot restore without one", dir: both, wantCode: codes.FailedPrecondition},
 		{name: "a snapshot taken with an image cannot restore without one", dir: durableOnly, wantCode: codes.FailedPrecondition},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.storage.restoresFromVolume(tc.dir)
+			fidelity := tc.fidelity
+			if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+				fidelity = memory
+			}
+			got, err := tc.storage.restoresFromVolume(tc.dir, fidelity)
 			if apierror.Code(err) != tc.wantCode {
 				t.Fatalf("restoresFromVolume error = %v, want code %v", err, tc.wantCode)
 			}
@@ -356,11 +383,13 @@ func TestRestoresFromVolume(t *testing.T) {
 // durable-dir volume on it, where the container specs then bind from.
 func TestGuestStateVolume(t *testing.T) {
 	dirs := &ateworkerpb.ActorDirs{RootDir: "/var/lib/ate/actors/a", DurableDirVolumeMountsDir: "/var/lib/ate/actors/a/durable-dir"}
-	wantDirs := []kata.GuestDir{
-		{Path: "durable-dir", Mode: 0o755},
+	durableDirs := []kata.GuestDir{
 		{Path: "durable-dir/cache", Mode: 0o777},
 		{Path: "durable-dir/data", Mode: 0o777},
 	}
+	wantDirs := append([]kata.GuestDir{{Path: "durable-dir", Mode: 0o755}}, durableDirs...)
+	// A disk also holds the rootfs uppers, which only root may read.
+	wantDiskDirs := append([]kata.GuestDir{{Path: "durable-dir", Mode: 0o755}, {Path: "rootfs-upper", Mode: 0o700}}, durableDirs...)
 	tests := []struct {
 		name   string
 		volume *ateworkerpb.StateVolume
@@ -378,7 +407,7 @@ func TestGuestStateVolume(t *testing.T) {
 	}, {
 		name:     "vhost-user-blk",
 		volume:   vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"),
-		want:     &kata.GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"subvol=live"}, Dirs: wantDirs},
+		want:     &kata.GuestStateVolume{Device: "/dev/vda", Fstype: "btrfs", Options: []string{"subvol=live"}, Dirs: wantDiskDirs},
 		wantVM:   ch.VmConfig{Disks: []ch.DiskConfig{{ID: stateVolumeDeviceID, VhostUser: true, VhostSocket: "/var/lib/ate/state-volumes/a/vhost.sock", NumQueues: 1, QueueSize: 128}}},
 		wantJSON: `"disks":[{"id":"state-volume","vhost_user":true,"vhost_socket":"/var/lib/ate/state-volumes/a/vhost.sock","num_queues":1,"queue_size":128}]`,
 	}}
@@ -417,6 +446,79 @@ func TestGuestStateVolume(t *testing.T) {
 			t.Errorf("guestDurableDir = %q, want the share", got)
 		}
 	})
+}
+
+// The guest overlays each rootfs on a disk it mounts, in a directory of
+// uppers per run of pristine boots: the host cannot empty the old one.
+func TestGuestUpper(t *testing.T) {
+	dirs := &ateworkerpb.ActorDirs{RootDir: t.TempDir()}
+	disk, err := resolveActorStorage(dirs, vhostVolume("/var/lib/ate/state-volumes/a/vhost.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := volumeContents{upper: true, durable: true, upperLineage: "activation-1"}
+	tests := []struct {
+		name          string
+		activationUID string
+		kept          volumeContents
+		keep          bool
+		wantLineage   string
+		wantCode      codes.Code
+	}{
+		{name: "a pristine boot starts a directory named after the activation", activationUID: "activation-2", kept: kept, wantLineage: "activation-2"},
+		{name: "a restore that keeps the uppers continues the snapshot's", activationUID: "activation-2", kept: kept, keep: true, wantLineage: "activation-1"},
+		{name: "a snapshot that names no directory", activationUID: "activation-2", kept: volumeContents{upper: true}, keep: true, wantCode: codes.InvalidArgument},
+		{name: "a snapshot that names a path", activationUID: "activation-2", kept: volumeContents{upper: true, upperLineage: "../durable-dir"}, keep: true, wantCode: codes.InvalidArgument},
+		{name: "a pristine boot without an activation", wantCode: codes.InvalidArgument},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := disk.withUpperLineage(tc.activationUID, tc.kept, tc.keep)
+			if apierror.Code(err) != tc.wantCode {
+				t.Fatalf("withUpperLineage = %v, want code %v", err, tc.wantCode)
+			}
+			if tc.wantCode != codes.OK {
+				return
+			}
+			base := "/run/kata-containers/sandbox/state-volume/rootfs-upper/" + tc.wantLineage + "/app"
+			want := &kata.GuestOverlay{UpperDir: base + "/fs", WorkDir: base + "/work"}
+			if diff := cmp.Diff(want, st.guestOverlay("app")); diff != "" {
+				t.Errorf("guestOverlay (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// The host has nothing to stage for uppers the guest holds.
+	t.Run("nothing is staged on the host", func(t *testing.T) {
+		if err := disk.stageUpper("", false, []string{"app"}); err != nil {
+			t.Fatalf("stageUpper: %v", err)
+		}
+		if entries, err := os.ReadDir(dirs.GetRootDir()); err != nil || len(entries) != 0 {
+			t.Errorf("actor root after staging = %v, %v; want it untouched", entries, err)
+		}
+	})
+
+	// The host overlays the rootfs for the other forms, whatever the
+	// activation.
+	for name, volume := range map[string]*ateworkerpb.StateVolume{
+		"host directory": hostDirVolume("/var/lib/ate/state-volumes/a/mnt"),
+		"image":          imageVolume("/var/lib/ate/state-volumes/a/data.img"),
+		"no volume":      nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, err := resolveActorStorage(dirs, volume)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err = st.withUpperLineage("", volumeContents{}, false)
+			if err != nil {
+				t.Fatalf("withUpperLineage: %v", err)
+			}
+			if o := st.guestOverlay("app"); o != nil {
+				t.Errorf("guestOverlay = %+v, want none", o)
+			}
+		})
+	}
 }
 
 // A failed restore must not delete rootfs changes the state volume holds: the

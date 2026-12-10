@@ -494,9 +494,11 @@ func (o *GuestOverlay) storage(containerID string) *agentpb.Storage {
 		Source: "overlay",
 		Fstype: "overlay",
 		// metacopy and index stay off for the reason StageMergedRootfs gives:
-		// the lower is rebuilt with new inodes for every activation.
+		// the lower is rebuilt with new inodes for every activation. The
+		// trailing "/." crosses the virtiofs submount created by
+		// --announce-submounts over ReconstructSharedDirFromImage's bind mount.
 		Options: []string{
-			"lowerdir=" + GuestSharedRootfs(containerID),
+			"lowerdir=" + GuestSharedRootfs(containerID) + "/.",
 			"upperdir=" + o.UpperDir,
 			"workdir=" + o.WorkDir,
 			"metacopy=off",
